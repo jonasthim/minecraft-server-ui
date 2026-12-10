@@ -1,6 +1,7 @@
 package selfupdate
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -153,6 +154,9 @@ func TestGameUnitDeniesBindingTheManagerPort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Windows checkouts may convert unit files to CRLF.
+	game = bytes.ReplaceAll(game, []byte("\r\n"), []byte("\n"))
+	manager = bytes.ReplaceAll(manager, []byte("\r\n"), []byte("\n"))
 	port := strconv.Itoa(int(managerReadinessPort))
 	if !strings.Contains(string(manager), "\nEnvironment=MINECRAFT_UI_ADDR=127.0.0.1:"+port+"\n") {
 		t.Fatal("manager unit no longer binds the canonical readiness port")
