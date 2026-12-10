@@ -49,6 +49,20 @@ SAFE_LOG_TEXT = re.compile(r"[A-Za-z0-9 :;,._/()'%-]{1,200}")
 SECRET_HINT = re.compile(r"(?i)pass|token|secret|credential|key|cookie|bearer")
 
 
+def launcher_words(line):
+    """Fail-closed view of one launcher stderr line: keep only short purely
+    alphabetic words (the error's wording); every other token, including
+    numbers, hex/base64, paths and URLs, becomes '#'. A line naming any
+    secret-like word is suppressed entirely."""
+    if SECRET_HINT.search(line):
+        return "suppressed"
+    words = []
+    for token in line.split()[:40]:
+        core = token.strip(".,:;()'\"")
+        words.append(core if re.fullmatch(r"[A-Za-z]{1,24}", core) else "#")
+    return " ".join(words)
+
+
 def manager_log_summary(limit=60):
     """Failure-only: the Windows service's own log, reduced to record names,
     levels, numbers and secret-free error text."""
@@ -83,14 +97,10 @@ def manager_log_summary(limit=60):
         print("MANAGERLOG " + " ".join(fields), file=sys.stderr)
         if isinstance(tail, str):
             # Launcher stderr: one bounded, filtered line at a time.
-            for raw in tail.replace("\\", "/").splitlines()[-20:]:
-                # Mask characters outside the safe set instead of dropping
-                # the line; lines that look secret-bearing stay suppressed.
-                text = re.sub(r"[^A-Za-z0-9 :;,._/()'%-]", "?", raw.strip())[:200]
-                if text and not SECRET_HINT.search(text):
+            for raw in tail.splitlines()[-20:]:
+                text = launcher_words(raw)
+                if text:
                     print("MANAGERLOG   launcher: " + text, file=sys.stderr)
-                elif text:
-                    print("MANAGERLOG   launcher: suppressed", file=sys.stderr)
     sys.stderr.flush()
 
 
