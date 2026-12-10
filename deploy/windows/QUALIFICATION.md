@@ -33,7 +33,17 @@ contents except `Uninstall -RemoveData -ConfirmRemoveData`, and no verb takes a
 backup: create a manager backup before `Upgrade`.
 
 - `Install -Binary <exe> -Credential (Get-Credential) [-DataDir] [-UpdaterBinary]`:
-  first install, unchanged. Refuses when the `MinecraftUI` service exists.
+  first install. Refuses when the `MinecraftUI` service exists. Before
+  creating anything, Install (and Recover when it recreates the service)
+  refuses a data directory that is a drive or share root, an 8.3 short name,
+  the Windows, Program Files, ProgramData or Users directory, anything inside
+  Windows, Program Files, the install directory or
+  `C:\ProgramData\MinecraftUIUpdate`, an ancestor of those, a path with a
+  reparse-point ancestor, or an existing non-empty directory that is neither
+  the canonical data directory nor holds `manager.db` (the same guard
+  `Uninstall -RemoveData` uses). Any junction, symbolic link or mount point
+  anywhere in a pre-existing data tree, or in the updater-state tree when
+  `-UpdaterBinary` is given, is a hard failure before any change.
   Install and Recover revoke any other principal (for example an earlier
   service account) across both trees in a fixed order: (1) stop the probe and
   terminate every process of the old and new service-account SIDs; (2) lock
@@ -46,7 +56,18 @@ backup: create a manager backup before `Upgrade`.
   current account on the root only (RX on Program Files, Modify on data),
   reaching children by inheritance. With no process of either account running
   and the root locked first, the walk cannot be raced by an unprivileged
-  account. Links in the data tree are reported, not modified. If the account
+  account. Step (1) also terminates every non-administrator account that owns
+  or holds an explicit ACE anywhere in the data tree (for example a user who
+  pre-created it); afterwards those processes are terminated again and the
+  whole data tree is verified (no reparse point, no foreign owner or explicit
+  ACE). A link appearing during the walk fails the verb with the root left
+  locked to Administrators. With `-UpdaterBinary`, a pre-existing
+  `C:\ProgramData\MinecraftUIUpdate` (kept by Uninstall or pre-created by
+  another user) is never reused as found: after the same refusal and
+  termination, its root is locked and every entry below it (per entry, `/L`,
+  never `/T`) gets Administrators ownership and `icacls /reset`, so only the
+  inherited Administrators/SYSTEM ACEs remain, protected DACLs included; the
+  tree is then verified. If the account
   changes while manager private maintenance directories exist, their explicit
   ACL names the old account and the manager will refuse them until reviewed.
 - `Upgrade -Binary <exe> [-UpdaterBinary <exe>]`: before touching anything,
@@ -83,7 +104,8 @@ backup: create a manager backup before `Upgrade`.
   removes `C:\Program Files\MinecraftUI`. The data directory and
   `C:\ProgramData\MinecraftUIUpdate` are kept and listed unless both switches
   are given; `-RemoveData` alone is refused without changes, and only the
-  canonical data path or a directory containing `manager.db` is deleted.
+  canonical data path, a directory containing `manager.db` or an empty
+  directory that passes the Install data-path guard is deleted.
   Before deleting, it stops the services, terminates remaining processes of
   the service account SIDs (never the invoking or Administrators-member SIDs),
   locks each root to Administrators/SYSTEM and strips every other principal's
@@ -96,26 +118,35 @@ backup: create a manager backup before `Upgrade`.
   manager is running and healthy. Otherwise stops the service, replaces a
   missing or unrunnable `minecraft-ui.exe` from `-Binary` or
   `minecraft-ui.exe.install-previous`, recreates a missing service (requires
-  `-Credential`, existing data directory; reapplies install ACLs and the updater
+  `-Credential`, existing data directory that passes the Install data-path and
+  reparse-point checks; reapplies install ACLs and the updater
   dependency; address resets to `127.0.0.1:8080`), then starts and
   health-checks. Refuses while a native self-update journal is pending.
 
 `.github/workflows/windows-installer.yml` runs
 `deploy/qualification/windows-installer.ps1` on hosted `windows-2022` and
-`windows-2025`: install v0.0.1, Check (Windows PowerShell 5.1 and pwsh 7),
+`windows-2025`: Install with `-DataDir C:\` or `%SystemRoot%` and Recover with
+`-DataDir C:\` refused with no installation and unchanged ACLs, install v0.0.1, Check (Windows PowerShell 5.1 and pwsh 7),
 non-PE upgrade refused with the manager PID unchanged, upgrade to v0.0.2
 (version asserted from the executable and the service log
 `native service starting` record), upgrade to a fixture that answers `version`
 then exits 1 (rollback to v0.0.2 asserted), Recover after deleting the
-executable, Recover after deleting the service using a second account (no entry
-of the tree may still be owned by or grant the first account, including a
-fixture file it owned; a junction to an outside sentinel must leave the
-sentinel's ACL unchanged), idempotent Recover, Uninstall
-keeping data (twice), reinstall onto kept data, Uninstall -RemoveData under
+executable, Recover after deleting the service refused while a junction to an
+outside sentinel sits in the data tree (service, data ACL, junction and
+sentinel unchanged), then, with the junction removed, Recover using a second
+account (no entry of the tree may still be owned by or grant the first
+account, including a fixture file it owned), idempotent Recover, Uninstall
+keeping data (twice), Install onto kept data refused with a planted junction,
+reinstall onto kept data, Uninstall -RemoveData under
 Windows PowerShell 5.1 with a planted junction and file symlink pointing at an
-outside sentinel (sentinel must survive), and an
-install with the updater/probe services followed by Check and Uninstall
--RemoveData. It does not exercise updater activation, upgrade with
+outside sentinel (sentinel must survive), an updater Install refused with a
+junction in a pre-created `C:\ProgramData\MinecraftUIUpdate\stages`, and an
+install with the updater/probe services over data and updater-state trees
+pre-created as owned by another local non-administrator with a foreign ACE on
+each `stages` directory (protected in the state tree): afterwards that account
+owns nothing and holds no ACE in either tree, the state tree carries only
+Administrators/SYSTEM and `stages` inherits again; followed by Check and
+Uninstall -RemoveData. It does not exercise updater activation, upgrade with
 `-UpdaterBinary`, physical hosts, Windows 10/11 client editions or game
 workloads.
 

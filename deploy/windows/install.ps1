@@ -259,14 +259,108 @@ function Lock-RootToAdministrators([string]$Root) {
   if ($LASTEXITCODE -ne 0) { throw "Could not remove $sid from $Root." }
  }
 }
+# Read-only survey of a tree that never follows reparse points: the reparse
+# entries found (the root included), and the SIDs owning or holding an explicit
+# ACE on any other entry. Without -Strict an unreadable directory or ACL is
+# counted and skipped; with -Strict it throws.
+function Get-TreeSurvey([string]$Root, [switch]$Strict) {
+ $links = New-Object 'System.Collections.Generic.List[string]'
+ $sids = New-Object 'System.Collections.Generic.HashSet[string]'
+ $unreadable = 0
+ $addSids = {
+  param($Path)
+  try { $acl = Get-Acl -LiteralPath $Path } catch { if ($Strict) { throw "Could not read the ACL of $Path." }; return 1 }
+  try { $null = $sids.Add($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) } catch {}
+  foreach ($rule in $acl.Access) { if (-not $rule.IsInherited) { $null = $sids.Add((Get-SidOf $rule.IdentityReference)) } }
+  return 0
+ }
+ $stack = New-Object 'System.Collections.Generic.Stack[string]'
+ $stack.Push([IO.Path]::GetFullPath($Root))
+ while ($stack.Count -gt 0) {
+  $dir = $stack.Pop()
+  if ([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint) { $links.Add($dir); continue }
+  $unreadable += (& $addSids $dir)
+  try { $children = @([IO.Directory]::EnumerateFileSystemEntries($dir)) }
+  catch { if ($Strict) { throw "Could not enumerate $dir." }; $unreadable++; continue }
+  foreach ($entry in $children) {
+   $attributes = [IO.File]::GetAttributes($entry)
+   if ($attributes -band [IO.FileAttributes]::ReparsePoint) { $links.Add($entry) }
+   elseif ($attributes -band [IO.FileAttributes]::Directory) { $stack.Push($entry) }
+   else { $unreadable += (& $addSids $entry) }
+  }
+ }
+ return [pscustomobject]@{ Links = $links.ToArray(); Sids = @($sids); Unreadable = $unreadable }
+}
+# Reparse points (junctions, symbolic links, mount points) anywhere in a data
+# or updater-state tree are a hard failure: the installer never follows,
+# modifies or trusts them. Refuses before any security change; returns the
+# survey (its SIDs feed the process termination of step 1).
+function Assert-TreeHasNoReparsePoints([string]$Root) {
+ $survey = Get-TreeSurvey $Root
+ if ($survey.Links.Count -gt 0) {
+  throw ("$Root contains $($survey.Links.Count) junction/symbolic link/mount point(s), first $($survey.Links[0]). Remove them (as links) and re-run; its security was not changed.")
+ }
+ return $survey
+}
+# Non-administrator account SIDs from a survey: candidates for termination.
+function Select-ForeignAccountSids([string[]]$Sids, [string[]]$Protected) {
+ return @($Sids | Where-Object { $_ -match '^S-1-5-21-' -and $_ -notin $Protected } | Select-Object -Unique)
+}
+# Shared by Install, Recover and Uninstall -RemoveData. Returns $null when
+# $Path may become (or be deleted as) the manager data directory, otherwise the
+# reason. Refused: non-absolute paths, drive and share roots, 8.3 short names
+# (they defeat the comparisons below), the Windows, Program Files,
+# ProgramData and Users directories, anything inside Windows or Program Files,
+# the install or updater-state directory or anything inside them, an ancestor
+# of any of those, any existing ancestor that is a reparse point, and an
+# existing non-empty directory that is neither the canonical data directory nor
+# contains manager.db.
+function Get-DataPathRefusal([string]$Path) {
+ if (-not (Test-AbsolutePath $Path)) { return 'is not an absolute path' }
+ $full = [IO.Path]::GetFullPath($Path).TrimEnd('\','/')
+ if ($full.Length -le 3 -or $full -match '^\\\\[^\\]+\\[^\\]+\z') { return 'is a drive or share root' }
+ if ($full -match '~[0-9]') { return 'contains an 8.3 short name; use the long path' }
+ $systemDrive = if ($env:SystemDrive) { $env:SystemDrive } else { 'C:' }
+ $noDescendants = @($env:SystemRoot,$env:ProgramFiles,${env:ProgramFiles(x86)},$env:ProgramW6432,$target,$updaterState)
+ foreach ($system in @($noDescendants + @($env:ProgramData,(Join-Path $systemDrive 'Users')))) {
+  if (-not $system) { continue }
+  $protected = [IO.Path]::GetFullPath($system).TrimEnd('\')
+  if ($full -ieq $protected -or $protected.StartsWith($full + '\', [StringComparison]::OrdinalIgnoreCase)) { return "is or contains $protected" }
+  if ($system -in $noDescendants -and $full.StartsWith($protected + '\', [StringComparison]::OrdinalIgnoreCase)) { return "is inside $protected" }
+ }
+ # A junction above the data directory would redirect every later operation.
+ $ancestor = $full
+ while ($ancestor) {
+  if (Test-Path -LiteralPath $ancestor) {
+   if ([IO.File]::GetAttributes($ancestor) -band [IO.FileAttributes]::ReparsePoint) { return "has a reparse point at $ancestor" }
+  }
+  $ancestor = [IO.Path]::GetDirectoryName($ancestor)
+ }
+ if (Test-Path -LiteralPath $full) {
+  if (-not (Test-Path -LiteralPath $full -PathType Container)) { return 'exists and is not a directory' }
+  $empty = @([IO.Directory]::EnumerateFileSystemEntries($full) | Select-Object -First 1).Count -eq 0
+  $managed = ($full -ieq $canonicalData) -or (Test-Path -LiteralPath (Join-Path $full 'manager.db')) -or $empty
+  if (-not $managed) { return 'is an existing non-empty directory that is not the canonical data directory and holds no manager.db' }
+ }
+ return $null
+}
+function Assert-DataPathAllowed([string]$Path) {
+ $reason = Get-DataPathRefusal $Path
+ if ($reason) { throw "Refusing data directory ${Path}: it $reason. Nothing was changed." }
+}
 # Repair ordering, shared by Install, Recover and Uninstall -RemoveData:
+#  0. (Install/Recover) any reparse point in the data tree refuses before any
+#     change; one appearing during the walk is a hard failure too;
 #  1. services stopped (caller) and every process of the old and new service
-#     account SIDs terminated;
+#     account SIDs, and of any account owning or holding an explicit ACE in
+#     the data tree, terminated;
 #  2. root locked to Administrators/SYSTEM (owner Administrators);
 #  3. per-entry walk that never follows reparse points (re-checked before each
 #     enumeration) removes stale explicit ACEs and stale ownership;
 #  4. only then the current account is granted on the root, reaching children
-#     through inheritance alone, never per entry.
+#     through inheritance alone, never per entry;
+#  5. (Install/Recover) foreign processes terminated again and the whole data
+#     tree verified: no reparse point, no foreign owner or explicit ACE.
 # With no process running as either account and the root locked first, no
 # unprivileged principal can modify or swap entries while the path-based
 # per-entry icacls (/L, never /T) runs, so a handle-based rewrite is not
@@ -284,7 +378,12 @@ function Set-InstallAcls([string]$AccountName, [string]$Data) {
   foreach ($rule in $acl.Access) { $candidates += (Get-SidOf $rule.IdentityReference) }
   try { $candidates += $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value } catch {}
  }
- $candidates = @($candidates | Where-Object { $_ -match '^S-1-5-21-' -and $_ -notin $protected } | Select-Object -Unique)
+ # Every account owning or holding an explicit ACE anywhere in data (for
+ # example a user who pre-created it) is terminated too, so none keeps an open
+ # handle into the tree. A reparse point in data refuses before any change.
+ $survey = Assert-TreeHasNoReparsePoints $Data
+ $candidates += $survey.Sids
+ $candidates = Select-ForeignAccountSids $candidates $protected
  Stop-ManagedService $probeService
  $left = Stop-ProcessesOwnedBy $candidates
  if ($left -gt 0) { throw "$left process(es) of the old or new service account are still running; refusing to change ACLs." }
@@ -299,7 +398,7 @@ function Set-InstallAcls([string]$AccountName, [string]$Data) {
   # 3. Owners and explicit ACEs outside the tree's allowed set are removed;
   # stale owners pass to Administrators.
   $links = Repair-TreeAccess $root $pair[2] 'S-1-5-32-544'
-  if ($links -gt 0) { Write-Output "WARN $links junction/symbolic link(s) in $root were not followed or modified; review them." }
+  if ($links -gt 0) { throw "$links junction/symbolic link(s) appeared in $root during the walk; it was left locked to Administrators. Remove them (as links) and re-run." }
   # 4. Inherited grant on the root only. The service account can modify only
   # data, never the executable.
   & icacls.exe $root '/grant:r' ('*' + $accountSid + ':(OI)(CI)' + $pair[1]) '/L' | Out-Null
@@ -308,6 +407,56 @@ function Set-InstallAcls([string]$AccountName, [string]$Data) {
    if ((Get-SidOf $rule.IdentityReference) -notin $allowed) { throw "Unexpected principal $($rule.IdentityReference) remains on $root." }
   }
  }
+ # 5. Terminate again anything started during the walk, then verify the whole
+ # data tree: no reparse point, no owner or explicit ACE outside the allowed set.
+ $left = Stop-ProcessesOwnedBy @($candidates | Where-Object { $_ -ne $accountSid })
+ if ($left -gt 0) { throw "$left process(es) of a foreign account started during the ACL repair." }
+ $after = Get-TreeSurvey $Data -Strict
+ if ($after.Links.Count -gt 0) { throw "A reparse point appeared in $Data during the ACL repair: $($after.Links[0])." }
+ $foreign = @($after.Sids | Where-Object { $_ -match '^S-1-[0-9-]+\z' -and $_ -notin $allowed })
+ if ($foreign.Count -gt 0) { throw "Foreign owner or explicit ACE ($($foreign[0])) remains in $Data after the ACL repair." }
+}
+# Updater state is private to Administrators and the LocalSystem updater, which
+# sets owners there but never explicit DACLs. A pre-existing tree (kept by
+# Uninstall, or pre-created by another user) is fully re-locked: refuse any
+# reparse point, terminate every non-administrator account owning or holding an
+# explicit ACE in it, lock the root, then per entry (icacls /L, never /T) set
+# Administrators as owner and /reset the DACL to the inherited
+# Administrators/SYSTEM ACEs, removing every explicit ACE including protected
+# DACLs. Terminate again (including accounts only visible once an unreadable
+# entry was taken over) and verify the whole tree.
+function Lock-UpdaterStateTree([string]$Root) {
+ $protected = Get-ProtectedSids
+ $survey = Assert-TreeHasNoReparsePoints $Root
+ $foreign = Select-ForeignAccountSids $survey.Sids $protected
+ $left = Stop-ProcessesOwnedBy $foreign
+ if ($left -gt 0) { throw "$left process(es) of an account with access to $Root are still running; refusing to change ACLs." }
+ Lock-RootToAdministrators $Root
+ $script:stateRoot = [IO.Path]::GetFullPath($Root)
+ $script:stateLinks = 0
+ $script:stateSids = New-Object 'System.Collections.Generic.HashSet[string]'
+ Invoke-TreeNoFollow $Root {
+  param($Path, $IsDir)
+  try { $null = $script:stateSids.Add((Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier]).Value) } catch {}
+  & icacls.exe $Path '/setowner' '*S-1-5-32-544' '/C' '/L' | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "Could not set Administrators ownership on $Path." }
+  # Readable now that Administrators own it: record who had access.
+  foreach ($rule in (Get-Acl -LiteralPath $Path).Access) { if (-not $rule.IsInherited) { $null = $script:stateSids.Add((Get-SidOf $rule.IdentityReference)) } }
+  if ($Path -ne $script:stateRoot) {
+   & icacls.exe $Path '/reset' '/C' '/L' | Out-Null
+   if ($LASTEXITCODE -ne 0) { throw "Could not reset the ACL of $Path." }
+  }
+ } {
+  param($Path, $IsDir)
+  $script:stateLinks++
+ }
+ if ($script:stateLinks -gt 0) { throw "$($script:stateLinks) junction/symbolic link(s) appeared in $Root during the walk; it was left locked to Administrators. Remove them (as links) and re-run." }
+ $left = Stop-ProcessesOwnedBy (Select-ForeignAccountSids (@($foreign) + @($script:stateSids)) $protected)
+ if ($left -gt 0) { throw "$left process(es) of a foreign account started during the updater state repair." }
+ $after = Get-TreeSurvey $Root -Strict
+ if ($after.Links.Count -gt 0) { throw "A reparse point appeared in $Root during the repair: $($after.Links[0])." }
+ $bad = @($after.Sids | Where-Object { $_ -match '^S-1-[0-9-]+\z' -and $_ -notin @('S-1-5-18','S-1-5-32-544') })
+ if ($bad.Count -gt 0) { throw "Foreign owner or explicit ACE ($($bad[0])) remains in $Root after the repair." }
 }
 # Before an administrator deletes a tree the service account could write:
 # the same steps 2-3 with no account re-granted. The caller has already
@@ -400,6 +549,12 @@ function Invoke-Install {
  if (-not (Test-AbsolutePath $Binary) -or -not (Test-AbsolutePath $DataDir)) { throw 'Absolute paths required.' }
  if (-not (Test-UnprivilegedAccountName $Credential.UserName)) { throw 'Use a dedicated unprivileged account.' }
  if (Get-Service -Name MinecraftUI -ErrorAction SilentlyContinue) { throw 'Service already exists. Use -Action Upgrade (or Check/Recover/Uninstall).' }
+ # Refuse before creating anything: an unsafe data path, or a reparse point in
+ # a pre-existing data or updater-state tree. Set-InstallAcls and
+ # Lock-UpdaterStateTree re-check under lock.
+ Assert-DataPathAllowed $DataDir
+ if (Test-Path -LiteralPath $DataDir) { $null = Assert-TreeHasNoReparsePoints $DataDir }
+ if ($UpdaterBinary -and (Test-Path -LiteralPath $updaterState)) { $null = Assert-TreeHasNoReparsePoints $updaterState }
  New-Item -ItemType Directory -Force -Path $target,$DataDir | Out-Null
  Copy-Item -LiteralPath $Binary -Destination $managerExe
  Set-InstallAcls $Credential.UserName $DataDir
@@ -415,11 +570,11 @@ function Invoke-Install {
   if (-not (Test-AbsolutePath $UpdaterBinary)) { throw 'Absolute updater binary path required.' }
   if (Get-Service -Name MinecraftUIUpdater,MinecraftUIUpdateProbe -ErrorAction SilentlyContinue) { throw 'Updater/probe service already exists; use reviewed maintenance.' }
   $control = Join-Path $DataDir 'selfupdate\control'
-  New-Item -ItemType Directory -Force -Path $updaterState,(Join-Path $updaterState 'stages'),$control,(Join-Path $DataDir 'selfupdate\stages') | Out-Null
-  & icacls.exe $updaterState '/inheritance:r' '/grant:r' 'BUILTIN\Administrators:(OI)(CI)F' 'NT AUTHORITY\SYSTEM:(OI)(CI)F'
-  if ($LASTEXITCODE -ne 0) { throw 'Privileged update state ACL failed.' }
-  & icacls.exe $updaterState '/setowner' 'BUILTIN\Administrators' '/T'
-  if ($LASTEXITCODE -ne 0) { throw 'Updater state ownership failed.' }
+  # Never reuse a pre-existing state tree as found: re-lock all of it before
+  # creating anything inside. Without -Force New-Item refuses a racing entry.
+  if (-not (Test-Path -LiteralPath $updaterState)) { New-Item -ItemType Directory -Path $updaterState | Out-Null }
+  Lock-UpdaterStateTree $updaterState
+  New-Item -ItemType Directory -Force -Path (Join-Path $updaterState 'stages'),$control,(Join-Path $DataDir 'selfupdate\stages') | Out-Null
   Copy-Item -LiteralPath $UpdaterBinary -Destination $updaterExe
   Copy-Item -LiteralPath $managerExe -Destination (Join-Path $target 'minecraft-ui-probe.exe')
   & icacls.exe $target '/setowner' 'BUILTIN\Administrators' '/T'
@@ -643,10 +798,10 @@ function Invoke-Uninstall {
  $data = if ($environment.DataDir) { $environment.DataDir } else { $DataDir }
  if (-not (Test-AbsolutePath $data)) { throw 'Data directory path is not absolute; nothing was changed.' }
  if ($RemoveData) {
-  # Only delete a directory that is recognisably manager data.
-  $full = [IO.Path]::GetFullPath($data).TrimEnd('\')
-  $looksManaged = ($full -ieq $canonicalData) -or (Test-Path -LiteralPath (Join-Path $full 'manager.db')) -or -not (Test-Path -LiteralPath $full)
-  if ($full.Length -le 3 -or $full -ieq $env:SystemRoot -or $full -ieq $target -or -not $looksManaged) { throw "Refusing to delete ${full}: not the canonical data directory and no manager.db present. Nothing was changed." }
+  # Only delete a directory that is recognisably manager data (the same
+  # guard Install and Recover apply before granting the service account).
+  $reason = Get-DataPathRefusal $data
+  if ($reason) { throw "Refusing to delete ${data}: it $reason. Nothing was changed." }
  }
  # Every non-administrator principal that can write the data tree: the service
  # accounts from SCM plus any explicit SID on the data root.
@@ -716,6 +871,12 @@ function Invoke-Recover {
  if ($config -and -not $environment.Valid) { throw 'MinecraftUI service Environment is missing or invalid; reinstall after Uninstall (data is kept).' }
  $data = if ($config) { $environment.DataDir } else { $DataDir }
  if (-not (Test-AbsolutePath $data)) { throw 'Absolute data directory required.' }
+ # Recreating the service re-applies install ACLs to $data: refuse an unsafe
+ # path or a reparse point in it before changing anything.
+ if (-not $config) {
+  Assert-DataPathAllowed $data
+  if (Test-Path -LiteralPath $data) { $null = Assert-TreeHasNoReparsePoints $data }
+ }
  $healthUrl = if ($config) { Resolve-HealthUrl $environment.Address } else { Resolve-HealthUrl '127.0.0.1:8080' }
  $exeVersion = Get-BinaryVersion $managerExe 'minecraft-ui'
  if ($config -and $config.State -eq 'Running' -and $exeVersion -and (Test-Health $healthUrl)) {

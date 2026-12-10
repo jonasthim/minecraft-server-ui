@@ -234,6 +234,19 @@ try {
  [InstallerLogonRight]::Set($sidB,$true)
  $rightBGranted = $true
 
+ $stage = 'data directory path guard'
+ # Install and Recover must refuse a drive root or system directory before
+ # creating, granting or changing anything.
+ $rootSddl = (Get-Acl -LiteralPath 'C:\').Sddl
+ $windowsSddl = (Get-Acl -LiteralPath $env:SystemRoot).Sddl
+ Assert-True ((Invoke-CredentialVerb '00-install-datadir-root' @{Binary=$BinaryV1;Credential=$credential;DataDir='C:\'}) -ne 0) 'Install accepted -DataDir C:\.'
+ Assert-True ((Invoke-CredentialVerb '00b-install-datadir-windows' @{Binary=$BinaryV1;Credential=$credential;DataDir=$env:SystemRoot}) -ne 0) 'Install accepted -DataDir %SystemRoot%.'
+ Assert-True ((Invoke-CredentialVerb '00c-recover-datadir-root' @{Action='Recover';Binary=$BinaryV1;Credential=$credential;DataDir='C:\'}) -ne 0) 'Recover accepted -DataDir C:\.'
+ Assert-True ((Get-Content -LiteralPath (Join-Path $OutputDirectory '00-install-datadir-root.txt') -Raw) -match 'Refusing data directory') 'Install did not report the data directory refusal.'
+ Assert-True ((Get-Acl -LiteralPath 'C:\').Sddl -ceq $rootSddl -and (Get-Acl -LiteralPath $env:SystemRoot).Sddl -ceq $windowsSddl) 'A refused data directory had its ACL changed.'
+ Assert-True (-not (Test-Path -LiteralPath $target) -and (Test-ServiceAbsent 'MinecraftUI')) 'A refused data directory left an installation behind.'
+ Add-Step 'install/recover refuse -DataDir C:\ and %SystemRoot%' 'pass'
+
  $stage = 'install v1'
  Assert-True ((Invoke-CredentialVerb '01-install' @{Binary=$BinaryV1;Credential=$credential}) -eq 0) 'Install failed.'
  Assert-True ((Get-Service MinecraftUI).Status -eq 'Stopped') 'Install started the service.'
@@ -319,8 +332,21 @@ try {
  & icacls.exe $sentinel '/grant' ('*' + $sid + ':(OI)(CI)F') | Out-Null
  & icacls.exe (Join-Path $sentinel 'inner\keep.txt') '/setowner' ('*' + $sid) | Out-Null
  $sentinelSddl = @($sentinel,(Join-Path $sentinel 'inner\keep.txt')) | ForEach-Object { (Get-Acl -LiteralPath $_).Sddl }
- New-Item -ItemType Junction -Path (Join-Path $data 'nested\planted-junction') -Target $sentinel | Out-Null
+ $plantedJunction = Join-Path $data 'nested\planted-junction'
+ New-Item -ItemType Junction -Path $plantedJunction -Target $sentinel | Out-Null
  Assert-True ((Invoke-Verb '07-recover-no-credential' 'pwsh' @('-Action','Recover')) -ne 0) 'Recover recreated a service without a credential.'
+ # A reparse point in the data tree is a hard failure, before any ACL change.
+ $dataSddl = (Get-Acl -LiteralPath $data).Sddl
+ Assert-True ((Invoke-CredentialVerb '07a-recover-junction' @{Action='Recover';Credential=$credentialB}) -ne 0) 'Recover accepted a junction in the data directory.'
+ Assert-True ((Get-Content -LiteralPath (Join-Path $OutputDirectory '07a-recover-junction.txt') -Raw) -match 'junction/symbolic link/mount point') 'Recover did not report the junction refusal.'
+ Assert-True ((Test-ServiceAbsent 'MinecraftUI') -and (Get-Acl -LiteralPath $data).Sddl -ceq $dataSddl) 'Refused Recover changed the service or the data ACL.'
+ $junction = Get-Item -LiteralPath $plantedJunction -Force
+ Assert-True (($junction.Attributes -band [IO.FileAttributes]::ReparsePoint) -and ((@($junction.Target)[0]).TrimEnd('\') -ieq $sentinel.TrimEnd('\'))) 'Refused Recover changed the planted junction.'
+ $after = @($sentinel,(Join-Path $sentinel 'inner\keep.txt')) | ForEach-Object { (Get-Acl -LiteralPath $_).Sddl }
+ Assert-True (($after -join '|') -ceq ($sentinelSddl -join '|')) 'Refused Recover changed the outside sentinel ACL.'
+ [IO.Directory]::Delete($plantedJunction,$false)
+ Assert-True ((Test-Path -LiteralPath (Join-Path $sentinel 'inner\keep.txt'))) 'Removing the junction as a link deleted the sentinel.'
+ Add-Step 'recover refuses a junction in the data directory' 'pass'
  Assert-True ((Invoke-CredentialVerb '07b-recover-service' @{Action='Recover';Credential=$credentialB}) -eq 0) 'Recover of missing service with account B failed.'
  Assert-True (Test-Healthy) 'Not healthy after service recovery.'
  $service = Get-CimInstance Win32_Service -Filter "Name='MinecraftUI'"
@@ -342,9 +368,7 @@ try {
  $violations | Set-Content (Join-Path $OutputDirectory '07e-account-a-residue.txt')
  Assert-True ($violations.Count -eq 0) ('Account A still owns or holds ACEs in the tree: ' + $violations.Count + ' entries.')
  $after = @($sentinel,(Join-Path $sentinel 'inner\keep.txt')) | ForEach-Object { (Get-Acl -LiteralPath $_).Sddl }
- Assert-True (($after -join '|') -ceq ($sentinelSddl -join '|')) 'Revocation followed the planted junction and changed the outside sentinel.'
- $junction = Get-Item -LiteralPath (Join-Path $data 'nested\planted-junction') -Force
- Assert-True (($junction.Attributes -band [IO.FileAttributes]::ReparsePoint) -and ((@($junction.Target)[0]).TrimEnd('\') -ieq $sentinel.TrimEnd('\'))) 'Planted junction no longer points at the sentinel after Recover.'
+ Assert-True (($after -join '|') -ceq ($sentinelSddl -join '|')) 'Recover changed the outside sentinel.'
  Assert-True ((Test-Path -LiteralPath (Join-Path $sentinel 'inner\keep.txt')) -and (Test-Path -LiteralPath (Join-Path $sentinel 'keep-file.txt'))) 'Sentinel contents changed during Recover.'
  Assert-True ((Invoke-Verb '07d-check-account-b' 'pwsh' @('-Action','Check')) -eq 0) 'Check failed after credential change.'
  Assert-True ((Invoke-Verb '07c-recover-idempotent' 'pwsh' @('-Action','Recover')) -eq 0) 'Recover on a healthy install failed.'
@@ -362,6 +386,18 @@ try {
  Assert-True ((Invoke-Verb '08c-uninstall-again' 'pwsh' @('-Action','Uninstall')) -eq 0) 'Repeated Uninstall was not idempotent.'
  Add-Step 'uninstall keeps data (+ idempotent rerun)' 'pass'
 
+ $stage = 'install refuses junction in data'
+ New-Item -ItemType Junction -Path $plantedJunction -Target $sentinel | Out-Null
+ $dataSddl = (Get-Acl -LiteralPath $data).Sddl
+ Assert-True ((Invoke-CredentialVerb '09a-install-junction' @{Binary=$BinaryV2;Credential=$credential}) -ne 0) 'Install accepted a junction in the data directory.'
+ Assert-True ((Get-Content -LiteralPath (Join-Path $OutputDirectory '09a-install-junction.txt') -Raw) -match 'junction/symbolic link/mount point') 'Install did not report the junction refusal.'
+ Assert-True ((Test-ServiceAbsent 'MinecraftUI') -and -not (Test-Path -LiteralPath $target)) 'Refused Install left an installation behind.'
+ Assert-True ((Get-Acl -LiteralPath $data).Sddl -ceq $dataSddl) 'Refused Install changed the data ACL.'
+ $after = @($sentinel,(Join-Path $sentinel 'inner\keep.txt')) | ForEach-Object { (Get-Acl -LiteralPath $_).Sddl }
+ Assert-True (($after -join '|') -ceq ($sentinelSddl -join '|')) 'Refused Install changed the outside sentinel ACL.'
+ [IO.Directory]::Delete($plantedJunction,$false)
+ Add-Step 'install refuses a junction in the data directory' 'pass'
+
  $stage = 'reinstall onto kept data'
  Assert-True ((Invoke-CredentialVerb '09-reinstall' @{Binary=$BinaryV2;Credential=$credential}) -eq 0) 'Reinstall onto kept data failed.'
  Start-Service MinecraftUI
@@ -370,6 +406,7 @@ try {
  foreach ($path in @($target,$exe,$data)) { Assert-True ($sidB -notin (Get-AclSids $path)) "Account B still holds an ACE on $path after reinstall as account A." }
  # A junction and a file symlink planted in the data directory must be
  # removed as links; the outside sentinel must survive (Windows PowerShell 5.1).
+ New-Item -ItemType Junction -Path $plantedJunction -Target $sentinel | Out-Null
  Assert-True ((Get-Item -LiteralPath (Join-Path $data 'nested\planted-junction') -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) 'Planted junction missing before RemoveData.'
  $violationsB = @(Get-TreeSidViolations $data $sidB)
  Assert-True ($violationsB.Count -eq 0) 'Account B still owns or holds ACEs after reinstall as account A.'
@@ -384,8 +421,49 @@ try {
  Add-Step 'uninstall -RemoveData removes planted junction/symlink as links; sentinel survives' 'pass'
  Add-Step 'reinstall on kept data, then uninstall -RemoveData' 'pass'
 
+ $stage = 'pre-created updater state'
+ # Simulate a local non-administrator (account B) who pre-created both trees:
+ # B owns the roots and the stages directories. The state stages directory has
+ # a protected DACL granting B (the relock must /reset it so SYSTEM inherits
+ # again); data stages has an explicit inheritable B grant (data keeps
+ # protected manager-private DACLs, so only foreign ACEs are stripped there).
+ $stateStages = Join-Path $updaterState 'stages'
+ $dataStages = Join-Path $data 'selfupdate\stages'
+ New-Item -ItemType Directory -Force -Path $stateStages,$dataStages | Out-Null
+ foreach ($path in @($updaterState,$stateStages,$data,(Join-Path $data 'selfupdate'),$dataStages)) {
+  & icacls.exe $path '/setowner' ('*' + $sidB) | Out-Null; Assert-True ($LASTEXITCODE -eq 0) 'Fixture owner change failed.'
+ }
+ & icacls.exe $stateStages '/inheritance:r' '/grant:r' ('*' + $sidB + ':(OI)(CI)F') 'BUILTIN\Administrators:(OI)(CI)F' | Out-Null
+ Assert-True ($LASTEXITCODE -eq 0) 'Fixture foreign state stages ACE failed.'
+ & icacls.exe $dataStages '/grant' ('*' + $sidB + ':(OI)(CI)F') | Out-Null
+ Assert-True ($LASTEXITCODE -eq 0) 'Fixture foreign data stages ACE failed.'
+ # A junction in the state tree is refused before anything is installed.
+ $stateJunction = Join-Path $stateStages 'planted-junction'
+ New-Item -ItemType Junction -Path $stateJunction -Target $sentinel | Out-Null
+ $stateSddl = (Get-Acl -LiteralPath $stateStages).Sddl
+ Assert-True ((Invoke-CredentialVerb '10a-install-updater-junction' @{Binary=$BinaryV1;Credential=$credential;UpdaterBinary=$UpdaterBinary}) -ne 0) 'Install accepted a junction in the updater state directory.'
+ Assert-True ((Test-ServiceAbsent 'MinecraftUI') -and -not (Test-Path -LiteralPath $target)) 'Refused updater Install left an installation behind.'
+ Assert-True ((Get-Acl -LiteralPath $stateStages).Sddl -ceq $stateSddl) 'Refused updater Install changed the state ACL.'
+ $after = @($sentinel,(Join-Path $sentinel 'inner\keep.txt')) | ForEach-Object { (Get-Acl -LiteralPath $_).Sddl }
+ Assert-True (($after -join '|') -ceq ($sentinelSddl -join '|')) 'Refused updater Install changed the outside sentinel ACL.'
+ [IO.Directory]::Delete($stateJunction,$false)
+ Add-Step 'install refuses a junction in the updater state directory' 'pass'
+
  $stage = 'updater services lifecycle'
  Assert-True ((Invoke-CredentialVerb '10-install-updater' @{Binary=$BinaryV1;Credential=$credential;UpdaterBinary=$UpdaterBinary}) -eq 0) 'Install with updater failed.'
+ # Both pre-created trees were re-locked: B owns nothing and holds no ACE, the
+ # state tree carries only Administrators/SYSTEM, and stages inherits again.
+ $residue = @(Get-TreeSidViolations $updaterState $sidB) + @(Get-TreeSidViolations $data $sidB)
+ $residue | Set-Content (Join-Path $OutputDirectory '10-foreign-residue.txt')
+ Assert-True ($residue.Count -eq 0) ('Pre-creating account still owns or holds ACEs: ' + $residue.Count + ' entries.')
+ foreach ($path in @($updaterState,$stateStages)) {
+  $acl = Get-Acl -LiteralPath $path
+  Assert-True ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544') "Updater state $path is not owned by Administrators."
+  foreach ($sidOnPath in (Get-AclSids $path)) { Assert-True ($sidOnPath -in @('S-1-5-18','S-1-5-32-544')) "Updater state $path grants $sidOnPath." }
+ }
+ Assert-True (-not (Get-Acl -LiteralPath $stateStages).AreAccessRulesProtected) 'Updater stages DACL is still protected after Install.'
+ Assert-True ('S-1-5-18' -in (Get-AclSids $stateStages)) 'SYSTEM has no access to updater stages after Install.'
+ Add-Step 'install re-locks pre-created data/updater-state trees with foreign stages ACEs' 'pass'
  foreach ($name in $services) { Assert-True (-not (Test-ServiceAbsent $name)) "Service $name was not installed." }
  # Services are deliberately left stopped: Check must report that as a failure.
  Assert-True ((Invoke-Verb '10b-check-stopped' 'pwsh' @('-Action','Check')) -eq 1) 'Check did not fail for a stopped service.'
