@@ -97,30 +97,57 @@ func TestContentRoleAndScopedTokenMatrix(t *testing.T) {
 	}
 	base := "/instances/alpha/content"
 	for _, role := range []string{"viewer", "operator", "admin"} {
-		for _, path := range []string{base, base + "/config"} {
-			w := request(role, "GET", path, "")
-			if w.Code != 200 || strings.Contains(w.Body.String(), "config-secret-canary") {
-				t.Fatal(role, path, w.Code, w.Body)
-			}
+		w := request(role, "GET", base, "")
+		if w.Code != 200 || strings.Contains(w.Body.String(), "config-secret-canary") {
+			t.Fatal(role, base, w.Code, w.Body)
 		}
 	}
-	for _, role := range []string{"", "viewer"} {
-		w := request(role, "GET", base+"/config/text?path=config%2Fsecret.toml", "")
+	// Configuration list/read/write are admin-only (finding S2): plugin and mod
+	// configuration can hold credentials and permission-plugin storage.
+	for _, role := range []string{"", "viewer", "operator", "limited-admin"} {
 		want := 403
 		if role == "" {
 			want = 401
 		}
-		if w.Code != want || strings.Contains(w.Body.String(), "config-secret-canary") {
-			t.Fatal(role, w.Code, w.Body)
+		for _, path := range []string{base + "/config", base + "/config/text?path=config%2Fsecret.toml"} {
+			w := request(role, "GET", path, "")
+			if w.Code != want || strings.Contains(w.Body.String(), "config-secret-canary") || strings.Contains(w.Body.String(), "secret.toml") {
+				t.Fatal(role, path, w.Code, w.Body)
+			}
 		}
 	}
-	w := request("operator", "GET", base+"/config/text?path=config%2Fsecret.toml", "")
-	if w.Code != 200 || !strings.Contains(w.Body.String(), "config-secret-canary") {
+	w := request("admin", "GET", base+"/config", "")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "config/secret.toml") || strings.Contains(w.Body.String(), "config-secret-canary") {
 		t.Fatal(w.Code, w.Body)
 	}
-	w = request("operator", "GET", base+"/config/text?path=config%2Fmissing.toml", "")
+	w = request("admin", "GET", base+"/config/text?path=config%2Fsecret.toml", "")
+	var configText content.ConfigText
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &configText) != nil || !strings.Contains(configText.Text, "config-secret-canary") {
+		t.Fatal(w.Code, w.Body)
+	}
+	w = request("admin", "GET", base+"/config/text?path=config%2Fmissing.toml", "")
 	if w.Code != 404 {
 		t.Fatal("missing config is not a typed 404", w.Code, w.Body)
+	}
+	configWrite, _ := json.Marshal(content.Mutation{Action: "config_write", ConfigPath: configText.Path, ExpectedSHA256: configText.SHA256, Text: "password=changed\n"})
+	for _, role := range []string{"viewer", "operator", "limited-admin"} {
+		w = request(role, "POST", base+"/previews", string(configWrite))
+		if w.Code != 403 {
+			t.Fatal(role, "config_write preview gate", w.Code, w.Body)
+		}
+	}
+	w = request("admin", "POST", base+"/previews", string(configWrite))
+	var configPreview content.Preview
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &configPreview) != nil || configPreview.ID == "" || len(configPreview.Blockers) > 0 {
+		t.Fatal("admin config_write preview", w.Code, w.Body)
+	}
+	w = request("limited-admin", "POST", base+"/previews/"+configPreview.ID+"/apply", "")
+	if w.Code != 403 {
+		t.Fatal("config_write applied with operate scope", w.Code, w.Body)
+	}
+	w = request("admin", "POST", base+"/previews/"+configPreview.ID+"/apply", "")
+	if w.Code != 202 {
+		t.Fatal("admin config_write apply", w.Code, w.Body)
 	}
 	for _, role := range []string{"viewer", "operator", "limited-admin"} {
 		w = request(role, "POST", base+"/uploads?filename=example.jar", "invalid")
@@ -138,11 +165,15 @@ func TestContentRoleAndScopedTokenMatrix(t *testing.T) {
 	if w.Code != 403 {
 		t.Fatal(w.Code, w.Body)
 	}
-	for _, body := range []string{`null`, `{"action":"disable","artifact_path":"/tmp/forged.jar"}`, `{"action":"disable"} {}`, `{"action":"config_write","config_path":"../server.properties","expected_sha256":"bad","text":"unsafe"}`} {
+	for _, body := range []string{`null`, `{"action":"disable","artifact_path":"/tmp/forged.jar"}`, `{"action":"disable"} {}`} {
 		w = request("operator", "POST", base+"/previews", body)
 		if w.Code != 422 {
 			t.Fatal(body, w.Code, w.Body)
 		}
+	}
+	w = request("admin", "POST", base+"/previews", `{"action":"config_write","config_path":"../server.properties","expected_sha256":"bad","text":"unsafe"}`)
+	if w.Code != 422 {
+		t.Fatal("unsafe config_write", w.Code, w.Body)
 	}
 	var b bytes.Buffer
 	z := zip.NewWriter(&b)

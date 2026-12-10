@@ -24,7 +24,15 @@ func contains(values []string, s string) bool {
 	}
 	return false
 }
-func needsAdmin(m Mutation) bool { return m.UploadID != "" || m.Trial }
+
+// RequiresAdministrator reports whether a mutation needs the admin role.
+// Administrator uploads, trials and configuration writes are admin-only:
+// plugin/mod configuration can hold credentials and permission-plugin
+// storage, so writing it would bypass the admin-only op/deop boundary.
+func (m Mutation) RequiresAdministrator() bool {
+	return m.UploadID != "" || m.Trial || m.Action == "config_write"
+}
+func needsAdmin(m Mutation) bool { return m.RequiresAdministrator() }
 func (s *Service) Preview(ctx context.Context, id string, m Mutation, actor domain.User) (Preview, error) {
 	if _, e := s.actor(ctx, actor.ID, needsAdmin(m)); e != nil {
 		return Preview{}, e

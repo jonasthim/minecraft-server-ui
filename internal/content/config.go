@@ -14,8 +14,12 @@ type ConfigListing struct {
 	Unsupported int          `json:"unsupported"`
 }
 
-func (s *Service) ConfigList(ctx context.Context, id string) (ConfigListing, error) {
+// ConfigList is admin-only: plugin/mod configuration may hold credentials.
+func (s *Service) ConfigList(ctx context.Context, id string, actor domain.User) (ConfigListing, error) {
 	result := ConfigListing{Files: []ConfigFile{}}
+	if _, e := s.actor(ctx, actor.ID, true); e != nil {
+		return result, e
+	}
 	if _, e := s.instances.Get(ctx, id); e != nil {
 		return result, e
 	}
@@ -129,8 +133,11 @@ func (s *Service) ConfigList(ctx context.Context, id string) (ConfigListing, err
 	sort.Slice(result.Files, func(i, j int) bool { return result.Files[i].Path < result.Files[j].Path })
 	return result, nil
 }
+
+// ConfigRead is admin-only and returns unredacted bytes so admins can edit
+// them; plugin/mod configuration may hold bot tokens and database passwords.
 func (s *Service) ConfigRead(ctx context.Context, id, name string, actor domain.User) (ConfigText, error) {
-	if _, e := s.actor(ctx, actor.ID, false); e != nil {
+	if _, e := s.actor(ctx, actor.ID, true); e != nil {
 		return ConfigText{}, e
 	}
 	if !configPath(name) {

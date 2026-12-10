@@ -397,36 +397,50 @@ func TestEditorCASRolePathsAndTextPreservation(t *testing.T) {
 	os.MkdirAll(filepath.Join(f.dirs.Server, "config"), 0700)
 	file := filepath.Join(f.dirs.Server, "config/example.toml")
 	os.WriteFile(file, []byte("# comments\nkey=old\npassword=secret-canary\n"), 0600)
-	read, e := f.s.ConfigRead(ctx, "alpha", "config/example.toml", operator)
+	read, e := f.s.ConfigRead(ctx, "alpha", "config/example.toml", admin)
 	if e != nil {
 		t.Fatal(e)
 	}
-	if _, e = f.s.ConfigRead(ctx, "alpha", read.Path, domain.User{ID: 3}); domain.AsError(e).Code != domain.CodeForbidden {
-		t.Fatal(e)
+	if !strings.Contains(read.Text, "secret-canary") {
+		t.Fatal("admin config read must return unredacted text for editing")
+	}
+	for _, u := range []domain.User{operator, {ID: 3}} {
+		if _, e = f.s.ConfigRead(ctx, "alpha", read.Path, u); domain.AsError(e).Code != domain.CodeForbidden {
+			t.Fatal("config read must be admin-only", u.ID, e)
+		}
+		if _, e = f.s.ConfigList(ctx, "alpha", u); domain.AsError(e).Code != domain.CodeForbidden {
+			t.Fatal("config list must be admin-only", u.ID, e)
+		}
 	}
 	next := strings.Replace(read.Text, "key=old", "key=new", 1)
-	p := f.preview(t, Mutation{Action: "config_write", ConfigPath: read.Path, ExpectedSHA256: read.SHA256, Text: next}, operator)
-	if j := f.apply(t, p, operator); j.State != domain.JobSucceeded {
+	if _, e = f.s.Preview(ctx, "alpha", Mutation{Action: "config_write", ConfigPath: read.Path, ExpectedSHA256: read.SHA256, Text: next}, operator); domain.AsError(e).Code != domain.CodeForbidden {
+		t.Fatal("operator config_write preview must be forbidden", e)
+	}
+	p := f.preview(t, Mutation{Action: "config_write", ConfigPath: read.Path, ExpectedSHA256: read.SHA256, Text: next}, admin)
+	if needs, e := f.s.PreviewNeedsAdministrator(ctx, "alpha", p.ID, admin.ID); e != nil || !needs {
+		t.Fatal("config_write preview must require administrator scope", needs, e)
+	}
+	if j := f.apply(t, p, admin); j.State != domain.JobSucceeded {
 		t.Fatal(j)
 	}
 	b, _ := os.ReadFile(file)
 	if string(b) != next {
 		t.Fatal("whole text was not preserved")
 	}
-	if _, e = f.s.Preview(ctx, "alpha", Mutation{Action: "config_write", ConfigPath: read.Path, ExpectedSHA256: read.SHA256, Text: "stale"}, operator); domain.AsError(e).Code != domain.CodeConflict {
+	if _, e = f.s.Preview(ctx, "alpha", Mutation{Action: "config_write", ConfigPath: read.Path, ExpectedSHA256: read.SHA256, Text: "stale"}, admin); domain.AsError(e).Code != domain.CodeConflict {
 		t.Fatal(e)
 	}
 	for _, name := range []string{"../server.properties", "config/../server.properties", "server.properties", "config/.hidden.toml", "plugins/top.yml", "config/world/secret.json", "config/rcon.properties", "config/a.jar", "config/a\\b.toml", "config/CON.txt"} {
-		if _, e = f.s.ConfigRead(ctx, "alpha", name, operator); e == nil {
+		if _, e = f.s.ConfigRead(ctx, "alpha", name, admin); e == nil {
 			t.Fatal("unsafe config accepted", name)
 		}
 	}
 	os.WriteFile(file, bytes.Repeat([]byte("x"), MaxConfigBytes+1), 0600)
-	if _, e = f.s.ConfigRead(ctx, "alpha", read.Path, operator); e == nil {
+	if _, e = f.s.ConfigRead(ctx, "alpha", read.Path, admin); e == nil {
 		t.Fatal("oversized config read")
 	}
 	os.WriteFile(file, []byte{0, 1, 2}, 0600)
-	if _, e = f.s.ConfigRead(ctx, "alpha", read.Path, operator); e == nil {
+	if _, e = f.s.ConfigRead(ctx, "alpha", read.Path, admin); e == nil {
 		t.Fatal("binary config read")
 	}
 }
@@ -446,7 +460,7 @@ func TestEditorRefusesSymlinksAndHardlinks(t *testing.T) {
 		if e != nil {
 			t.Skip(e)
 		}
-		if _, e = f.s.ConfigRead(ctx, "alpha", "config/"+link, operator); e == nil {
+		if _, e = f.s.ConfigRead(ctx, "alpha", "config/"+link, admin); e == nil {
 			t.Fatal("linked config accepted", link)
 		}
 	}
@@ -789,7 +803,7 @@ func TestConfigListingDisclosesBoundAndOmitsReservedAreas(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	listing, e := f.s.ConfigList(ctx, "alpha")
+	listing, e := f.s.ConfigList(ctx, "alpha", admin)
 	if e != nil {
 		t.Fatal(e)
 	}

@@ -18,11 +18,13 @@ func MountContent(router chi.Router, service *content.Service) {
 		v, e := service.Snapshot(r.Context(), chi.URLParam(r, "instanceId"))
 		contentResponse(w, v, e)
 	})
-	router.With(auth.RequireRole(domain.RoleViewer)).Get("/instances/{instanceId}/content/config", func(w http.ResponseWriter, r *http.Request) {
-		v, e := service.ConfigList(r.Context(), chi.URLParam(r, "instanceId"))
+	// Configuration list/read/write are admin-only: plugin and mod configuration
+	// can hold credentials and permission-plugin storage (finding S2).
+	router.With(auth.RequireRole(domain.RoleAdmin)).Get("/instances/{instanceId}/content/config", func(w http.ResponseWriter, r *http.Request) {
+		v, e := service.ConfigList(r.Context(), chi.URLParam(r, "instanceId"), *auth.UserFrom(r.Context()))
 		contentResponse(w, v, e)
 	})
-	router.With(auth.RequireRole(domain.RoleOperator)).Get("/instances/{instanceId}/content/config/text", func(w http.ResponseWriter, r *http.Request) {
+	router.With(auth.RequireRole(domain.RoleAdmin)).Get("/instances/{instanceId}/content/config/text", func(w http.ResponseWriter, r *http.Request) {
 		v, e := service.ConfigRead(r.Context(), chi.URLParam(r, "instanceId"), r.URL.Query().Get("path"), *auth.UserFrom(r.Context()))
 		contentResponse(w, v, e)
 	})
@@ -46,7 +48,7 @@ func MountContent(router chi.Router, service *content.Service) {
 			v, e := service.Preview(r.Context(), chi.URLParam(r, "instanceId"), input, *auth.UserFrom(r.Context()))
 			contentResponse(w, v, e)
 		})
-		if input.UploadID != "" || input.Trial {
+		if input.RequiresAdministrator() {
 			auth.RequireRole(domain.RoleAdmin)(handler).ServeHTTP(w, r)
 			return
 		}

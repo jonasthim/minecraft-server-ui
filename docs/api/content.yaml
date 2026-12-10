@@ -130,7 +130,7 @@
         "tags": [
           "content"
         ],
-        "summary": "Viewer: allowlisted config filenames and sizes only; bounded listing discloses truncation",
+        "summary": "Administrator: allowlisted config filenames and sizes; bounded listing discloses truncation; operators and viewers receive 403",
         "parameters": [
           {
             "name": "instanceId",
@@ -249,7 +249,7 @@
         "tags": [
           "content"
         ],
-        "summary": "Operator: sensitive UTF-8 config contents; no viewer access",
+        "summary": "Administrator: sensitive unredacted UTF-8 config contents (may hold plugin tokens and passwords); operators and viewers receive 403",
         "parameters": [
           {
             "name": "instanceId",
@@ -625,7 +625,7 @@
         "tags": [
           "content"
         ],
-        "summary": "Operator catalog lifecycle/config preview; administrator upload/trial; no activation",
+        "summary": "Operator catalog lifecycle preview; administrator upload/trial/config_write; no activation",
         "parameters": [
           {
             "name": "instanceId",
@@ -754,7 +754,7 @@
         "tags": [
           "content"
         ],
-        "summary": "Operator: enqueue a reviewed preview; administrator scope required for uploaded/trial content",
+        "summary": "Operator: enqueue a reviewed preview; administrator scope required for uploaded/trial content and config_write",
         "parameters": [
           {
             "name": "instanceId",

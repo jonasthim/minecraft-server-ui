@@ -35,7 +35,9 @@ try {
   if (path.endsWith('/metrics')) return json({ instance_id: path.split('/')[2], resolution: 'raw', interval_seconds: 30, cpu_convention: 'Intercepted JVM fixture', points: [] });
   if (path.endsWith('/players')) return json({ snapshot: { instance_id: path.split('/')[2], observed_at: now, known: false, complete: false, players: [], gap: true, reason: 'Intercepted fixture: no game telemetry' } });
   if (path === '/catalog/providers') return json({ providers: ['modrinth', 'curseforge', 'hangar'].map(provider => ({ provider, enabled: true, reason: '' })) });
-  if (path.endsWith('/content/config')) return json({ files: [], truncated: false, unsupported: 0 });
+  if (path.includes('/content/config') && role !== 'admin') return route.fulfill({ status: 403, json: { error: { code: 'forbidden', message: 'Fixture: addon configuration is admin-only' } } });
+  if (path.endsWith('/content/config')) return json({ files: [{ path: 'config/example.toml', size: 22 }], truncated: false, unsupported: 0 });
+  if (path.endsWith('/content/config/text')) return json({ path: 'config/example.toml', sha256: 'b'.repeat(64), text: 'password=fixture-secret' });
   if (path.endsWith('/content')) return json({ revision: installed ? '2' : '1', tuple, items: installed ? [{ id: 'dep-installed', name: 'dependency', version: 'dep-release', kind: 'mod', enabled: dependencyEnabled, selection: { provider: 'modrinth', project_id: 'dependency', version_id: 'dep-release', file_id: 'dep-release-file' }, sha256: 'a'.repeat(64), descriptor: {}, dependencies: [] }] : [], automatic_blockers: previewBlockers() });
   if (path.endsWith('/modpack')) return json({ baseline: null, blockers: [], customizations: { entries: [], notices: [], complete: true } });
   if (path.includes('/search')) {
@@ -226,6 +228,22 @@ try {
  assert.equal(await page.getByRole('button', { name: /^Preview installation/ }).count(), 0);
  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
  results.push('390px keyboard dependency navigation, role reset discards held pages and clears preview/jobs, viewer browsing cannot mutate');
+ for (const current of ['operator', 'admin']) {
+  role = current; calls.length = 0; await page.reload();
+  await page.getByRole('heading', { name: 'Addon configuration', exact: true }).waitFor();
+  if (current === 'operator') {
+   await page.getByText('Administrator access required', { exact: true }).waitFor();
+   assert.equal(await page.getByRole('button', { name: 'Edit config/example.toml', exact: true }).count(), 0);
+   assert.equal(calls.some(call => call.includes('/content/config')), false);
+   assert.equal(await page.getByRole('button', { name: /^Uninstall / }).count() + await page.getByRole('button', { name: 'Search compatible releases', exact: true }).count() > 0, true);
+  } else {
+   await page.getByRole('button', { name: 'Edit config/example.toml', exact: true }).click();
+   await page.getByRole('textbox', { name: 'Edit config/example.toml', exact: true }).waitFor();
+   assert.equal(await page.getByText('Administrator access required', { exact: true }).count(), 0);
+  }
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+ }
+ results.push('addon configuration is admin-only: operators never request config, see the explanation and keep content controls; admins open the editor');
  assert.deepEqual(errors, []);
  console.log(JSON.stringify({ evidence: 'intercepted shipping UI only', results }, null, 2));
  await context.close();

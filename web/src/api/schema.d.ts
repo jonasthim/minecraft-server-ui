@@ -887,7 +887,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Viewer: allowlisted config filenames and sizes only; bounded listing discloses truncation */
+        /** Administrator: allowlisted config filenames and sizes; bounded listing discloses truncation; operators and viewers receive 403 */
         get: operations["contentConfigList"];
         put?: never;
         post?: never;
@@ -904,7 +904,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Operator: sensitive UTF-8 config contents; no viewer access */
+        /** Administrator: sensitive unredacted UTF-8 config contents (may hold plugin tokens and passwords); operators and viewers receive 403 */
         get: operations["contentConfigRead"];
         put?: never;
         post?: never;
@@ -941,7 +941,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Operator catalog lifecycle/config preview; administrator upload/trial; no activation */
+        /** Operator catalog lifecycle preview; administrator upload/trial/config_write; no activation */
         post: operations["contentPreview"];
         delete?: never;
         options?: never;
@@ -958,7 +958,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Operator: enqueue a reviewed preview; administrator scope required for uploaded/trial content */
+        /** Operator: enqueue a reviewed preview; administrator scope required for uploaded/trial content and config_write */
         post: operations["contentApply"];
         delete?: never;
         options?: never;
