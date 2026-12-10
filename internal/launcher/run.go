@@ -182,6 +182,23 @@ func (s *session) handle(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// consoleProperties keep TerminalConsoleAppender (Paper, Forge, NeoForge) off
+// JLine: the JVM never has a terminal, only manager pipes. On Windows JLine
+// otherwise probes with an external POSIX helper that can block forever, and
+// the server's shutdown hook then waits on logging (JVM forced at timeout).
+var consoleProperties = []string{"-Dterminal.jline=false", "-Dterminal.ansi=false"}
+
+// jvmArguments prefixes the fixed console properties for a managed java
+// executable; JVM options must precede the main class or -jar, and the sealed
+// launch specification is unchanged.
+func jvmArguments(executable string, args []string) []string {
+	switch strings.ToLower(filepath.Base(executable)) {
+	case "java", "java.exe":
+		return append(append([]string(nil), consoleProperties...), args...)
+	}
+	return append([]string(nil), args...)
+}
+
 // Run owns the child until Wait returns. ctx controls launcher shutdown only;
 // a manager request's context is never inherited by the JVM.
 func Run(ctx context.Context, cfg Config, parentStdin io.Reader) error {
@@ -240,7 +257,7 @@ func run(ctx context.Context, cfg Config, parentStdin io.Reader, verify func(con
 	if _, err = rand.Read(token); err != nil {
 		return err
 	}
-	cmd := exec.Command(disk.Spec.Executable, disk.Spec.Args...) // no shell; independent lifetime
+	cmd := exec.Command(disk.Spec.Executable, jvmArguments(disk.Spec.Executable, disk.Spec.Args)...) // no shell; independent lifetime
 	cmd.Dir = disk.Spec.WorkingDir
 	cmd.Env = environment(disk.Env)
 	cmd.Stdout = log

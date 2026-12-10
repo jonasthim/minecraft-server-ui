@@ -173,3 +173,22 @@ func TestCommandRejectsIndirectLifecycleExecution(t *testing.T) {
 		}
 	}
 }
+
+func TestJVMArgumentsPrefixConsolePropertiesWithoutMutatingSpec(t *testing.T) {
+	spec := []string{"-Xms512M", "-Xmx2048M", "-jar", "server.jar", "nogui"}
+	if got := jvmArguments("/opt/test/fake-jvm", spec); strings.Join(got, "\x00") != strings.Join(spec, "\x00") {
+		t.Fatalf("non-java executable received console properties: %q", got)
+	}
+	got := jvmArguments(filepath.Join("runtimes", "temurin", "bin", "java"), spec)
+	if win := jvmArguments(`C:\rt\bin\JAVA.EXE`, spec); len(win) != len(spec)+2 && filepath.Separator == '\\' {
+		t.Fatalf("windows java.exe not recognised: %q", win)
+	}
+	want := []string{"-Dterminal.jline=false", "-Dterminal.ansi=false", "-Xms512M", "-Xmx2048M", "-jar", "server.jar", "nogui"}
+	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("arguments = %q", got)
+	}
+	got[0] = "changed"
+	if spec[0] != "-Xms512M" || consoleProperties[0] != "-Dterminal.jline=false" {
+		t.Fatal("jvmArguments aliased its inputs")
+	}
+}
