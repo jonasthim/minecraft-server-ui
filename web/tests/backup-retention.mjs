@@ -20,6 +20,7 @@ try {
   if(path==='/auth/me')return json({user:{id:account,username:'fixture',display_name:'Fixture',email:'',role,disabled:false,local:true},csrf_token:'fixture'});
   if(path==='/auth/logout')return route.fulfill({status:204});
   if(path==='/jobs')return json({jobs:[]});
+  if(path==='/system/update')return json({current_version:'0.0.0-dev',schema:16,trust_configured:false,activation_available:false,disabled_reason:'Release trust is not configured.',schema_policy:'unchanged_schema_only',stages:[],staging_error:''});
   if(path==='/instances')return json({instances:[detail('alpha'),detail('beta')]});
   if(/^\/instances\/(alpha|beta)$/.test(path))return json({detail:detail(path.split('/')[2])});
   if(path.endsWith('/lifecycle'))return json({installed:false,process:'stopped',process_running:false,readiness:'stopped',autostart_desired:false,autostart_applied:false});

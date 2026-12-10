@@ -4,6 +4,7 @@ import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { useAuth } from '../features/auth/AuthProvider'
 import { api } from '../api/client'
 import { JobActivity } from '../features/jobs'
+import { UpdateBanner } from '../features/selfupdate/UpdateBanner'
 import type { components } from '../api/schema'
 import { startMetricsPoll } from '../features/metrics/poll'
 import { notifications } from '@mantine/notifications'
@@ -52,6 +53,6 @@ export function Shell({ children }: { children: ReactNode }) {
     </Stack><Stack mt="auto" gap="xs"><Divider color="#46554a" /><Text size="sm" px="sm" style={{ overflowWrap: "anywhere" }}>{user?.display_name || user?.username}</Text><Text size="xs" px="sm" c="#c6d6c8">{user?.role === "admin" ? "Administrator" : user?.role === "operator" ? "Operator" : "Viewer"}</Text>
       <Button className="app-signout" variant="subtle" color="gray" onClick={() => { void logout().catch((error: unknown) => notifications.show({ color: 'red', title: 'Sign out failed', message: error instanceof Error ? error.message : 'Try again' })) }}>Sign out</Button>
     </Stack></AppShell.Navbar>
-    <AppShell.Main component="div"><main id="main-content" tabIndex={-1} className="app-content">{children}</main></AppShell.Main>
+    <AppShell.Main component="div"><main id="main-content" tabIndex={-1} className="app-content"><UpdateBanner />{children}</main></AppShell.Main>
   </AppShell></>
 }

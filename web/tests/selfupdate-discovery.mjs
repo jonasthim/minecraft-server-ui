@@ -70,6 +70,18 @@ async function scenario(name, options, test) {
   await page.clock.install();
   try {
     await page.goto(base + '/settings/update');
+    // The admin shell banner performs one automatic discovery on load; the
+    // scenarios below count only explicit page interactions after it.
+    if ((fixture.role ?? 'admin') === 'admin' && fixture.trust !== false) {
+      for (let waited = 0; calls.discover < 1 && waited < 5000; waited += 50) await new Promise(resolve => setTimeout(resolve, 50));
+      assert.equal(calls.discover, 1, 'admin shell performs one automatic release discovery');
+      calls.discover = 0;
+      if ((fixture.comparison ?? 'newer') === 'newer' && !fixture.discoveryError) {
+        await page.getByText('Minecraft Server UI v1.10.0 is available', { exact: true }).waitFor();
+        await page.getByRole('button', { name: 'Dismiss until the next release' }).click();
+        assert.equal(await page.getByText('Minecraft Server UI v1.10.0 is available', { exact: true }).count(), 0);
+      }
+    }
     await test({ page, fixture, calls });
     assert.deepEqual(errors, []);
     results.push({ name, calls, errors });
