@@ -27,6 +27,8 @@ type testNative struct {
 	stops      int
 	command    func(string) error
 	inspectErr error
+	// starting makes the next Inspect calls report a launching JVM.
+	starting int
 }
 
 func (n *testNative) WithStopped(_ context.Context, _ string, fn func() error) error {
@@ -55,6 +57,10 @@ func (n *testNative) Identity(_ context.Context, id string) (domain.ProcessIdent
 	return domain.ProcessIdentity{InstanceID: id, PID: 12}, nil
 }
 func (n *testNative) Inspect(context.Context, domain.ProcessIdentity) (supervisor.Observation, error) {
+	if n.starting > 0 {
+		n.starting--
+		return supervisor.Observation{ProcessRunning: n.running, State: domain.StateStarting}, n.inspectErr
+	}
 	return supervisor.Observation{ProcessRunning: n.running, State: domain.StateRunning}, n.inspectErr
 }
 func (n *testNative) SetAutostart(context.Context, string, bool) error { return n.autoErr }
@@ -382,11 +388,17 @@ func TestStartedProcessWithoutReadinessRemainsRunningAndReportsIt(t *testing.T) 
 	}
 }
 func TestStartupVerificationFreshAcknowledgementAndGenerationFence(t *testing.T) {
-	for _, stale := range []bool{false, true} {
-		t.Run(map[bool]string{false: "fresh", true: "changed_generation"}[stale], func(t *testing.T) {
+	for _, name := range []string{"fresh", "changed_generation", "briefly_starting"} {
+		stale := name == "changed_generation"
+		t.Run(name, func(t *testing.T) {
 			s, _, n := fixture(t)
 			ctx := context.Background()
 			n.running = true
+			if name == "briefly_starting" {
+				// systemd reports "activating" just after launch; readiness
+				// must wait for the same live JVM instead of failing.
+				n.starting = 2
+			}
 			paths, err := instance.NewPaths(s.dataDir)
 			if err != nil {
 				t.Fatal(err)

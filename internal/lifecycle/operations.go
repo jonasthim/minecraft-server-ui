@@ -338,6 +338,7 @@ func (s *Service) startGuarded(ctx context.Context, e *jobs.Execution, guard Rec
 	}
 	err = s.verifyReady(ctx, e, started)
 	if err != nil {
+		slog.WarnContext(ctx, "start readiness verification failed", "instance", instanceID, "error", err)
 		return s.startFailure(e, instanceID, "JVM start did not reach acknowledged game readiness and required settings verification.")
 	}
 	return e.Log(ctx, "JVM running; fresh native game readiness and required settings readback verified. Gameplay overrides remain unverified.")

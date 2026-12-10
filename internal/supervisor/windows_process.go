@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,17 +36,24 @@ func (s *Supervisor) platformStart(ctx context.Context, id string) error {
 		stdin.Close()
 		return fmt.Errorf("launcher parent pipe is not a native file")
 	}
+	// Keep the launcher's last diagnostic output; it is otherwise discarded
+	// and a launcher that exits before publishing an identity leaves no trace.
+	stderr := &tailBuffer{limit: 4096}
+	cmd.Stderr = stderr
 	if err = cmd.Start(); err != nil {
 		stdin.Close()
 		return fmt.Errorf("start native launcher: %w", err)
 	}
-	running := &child{stdin: file, done: make(chan struct{})}
+	running := &child{stdin: file, done: make(chan struct{}), stderr: stderr}
 	s.mu.Lock()
 	s.children[id] = running
 	s.mu.Unlock()
 	go func() {
 		running.err = cmd.Wait()
 		stdin.Close()
+		if running.err != nil {
+			slog.Warn("native launcher exited with an error", "instance", id, "error", running.err, "stderr_tail", stderr.String())
+		}
 		close(running.done)
 		s.mu.Lock()
 		if s.children[id] == running {

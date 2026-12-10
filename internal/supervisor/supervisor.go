@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -129,10 +130,36 @@ type Observation struct {
 	WatchdogError  string
 }
 type child struct {
-	stdin *os.File
-	done  chan struct{}
-	err   error
+	stdin  *os.File
+	done   chan struct{}
+	err    error
+	stderr *tailBuffer
 }
+
+// launcherState describes the tracked launcher child for a start that did
+// not publish an identity: still running, exited (with its error), or absent
+// (systemd-managed hosts never track a child here).
+func (s *Supervisor) launcherState(id string) (state, stderr string) {
+	s.mu.Lock()
+	c := s.children[id]
+	s.mu.Unlock()
+	if c == nil {
+		return "untracked", ""
+	}
+	if c.stderr != nil {
+		stderr = c.stderr.String()
+	}
+	select {
+	case <-c.done:
+		if c.err != nil {
+			return "exited: " + c.err.Error(), stderr
+		}
+		return "exited", stderr
+	default:
+		return "running", stderr
+	}
+}
+
 type Supervisor struct {
 	cfg         Config
 	mu          sync.Mutex
@@ -276,6 +303,8 @@ func (s *Supervisor) Start(ctx context.Context, id string, spec domain.LaunchSpe
 		case <-ctx.Done():
 			return domain.ProcessIdentity{}, ctx.Err()
 		case <-timeout.C:
+			state, stderr := s.launcherState(id)
+			slog.Warn("launcher did not publish a live JVM identity", "instance", id, "launcher", state, "stderr_tail", stderr, "timeout", launcherPublishTimeout.String())
 			return domain.ProcessIdentity{}, domain.E(domain.CodeUnavailable, "launcher did not publish a live JVM identity; inspect service and console logs")
 		case <-ticker.C:
 		}

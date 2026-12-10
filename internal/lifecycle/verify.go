@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -96,6 +97,39 @@ func (s *Service) verifyReady(ctx context.Context, e *jobs.Execution, expected d
 	}
 	wait, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
+	for {
+		err := s.verifyReadySession(wait, e, expected)
+		if err == nil || domain.AsError(err).Code != domain.CodeUnavailable || !s.sameLiveProcess(wait, expected) {
+			return err
+		}
+		// A freshly launched JVM is briefly "starting" (systemd activating) or
+		// its control channel is not yet up; the session refuses both. Retry
+		// while the exact process we started is still alive.
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-wait.Done():
+			timer.Stop()
+			return errors.Join(err, wait.Err())
+		case <-timer.C:
+		}
+	}
+}
+
+// sameLiveProcess reports whether the expected JVM generation is still the
+// recorded identity and its process is running.
+func (s *Service) sameLiveProcess(ctx context.Context, expected domain.ProcessIdentity) bool {
+	if s.native == nil {
+		return false
+	}
+	identity, err := s.native.Identity(ctx, expected.InstanceID)
+	if err != nil || identity != expected {
+		return false
+	}
+	observed, err := s.native.Inspect(ctx, identity)
+	return err == nil && observed.ProcessRunning
+}
+
+func (s *Service) verifyReadySession(wait context.Context, e *jobs.Execution, expected domain.ProcessIdentity) error {
 	return s.control.WithJobSession(wait, e, func(session *console.Session) error {
 		current, err := session.Identity(wait)
 		if err != nil {

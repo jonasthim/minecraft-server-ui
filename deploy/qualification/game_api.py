@@ -952,7 +952,12 @@ def windows_native_identity(value, executable):
     # has microsecond precision and cannot represent every native 100 ns tick.
     require(type(value["pid"]) is int and 1 < value["pid"] <= 0xffffffff, "native_identity_invalid")
     script = WINDOWS_SNAPSHOT_SCRIPT + "\n[GameAcceptanceNativeIdentity]::Snapshot(" + str(value["pid"]) + ") | ConvertTo-Json -Compress"
-    result = subprocess.run(["pwsh", "-NoProfile", "-Command", script], capture_output=True, timeout=20)
+    try:
+        # Add-Type compiles the helper on each call; a JVM starting alongside
+        # can push that well past 20 s on hosted Windows runners.
+        result = subprocess.run(["pwsh", "-NoProfile", "-Command", script], capture_output=True, timeout=90)
+    except subprocess.TimeoutExpired as error:
+        raise Failure("native_identity_timeout") from error
     require(result.returncode == 0, "native_process_absent")
     process = json.loads(result.stdout)
     require(type(process.get("pid")) is int and process["pid"] == value["pid"], "native_pid_mismatch")

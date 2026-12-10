@@ -72,14 +72,23 @@ def manager_log_summary(limit=60):
         fields = [str(record.get("time", ""))[:40], str(record.get("level", ""))[:8]]
         message = record.get("msg")
         fields.append(message if isinstance(message, str) and SAFE_LOG_TEXT.fullmatch(message) else "unprintable")
+        tail = record.get("stderr_tail")
         for name, value in record.items():
-            if name in {"time", "level", "msg"} or not re.fullmatch(r"[a-z_]{1,32}", name):
+            if name in {"time", "level", "msg", "stderr_tail"} or not re.fullmatch(r"[a-z_]{1,32}", name):
                 continue
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 fields.append(f"{name}={value}")
             elif isinstance(value, str) and SAFE_LOG_TEXT.fullmatch(value) and not SECRET_HINT.search(value):
                 fields.append(f"{name}={value}")
         print("MANAGERLOG " + " ".join(fields), file=sys.stderr)
+        if isinstance(tail, str):
+            # Launcher stderr: one bounded, filtered line at a time.
+            for raw in tail.replace("\\", "/").splitlines()[-20:]:
+                text = raw.strip()[:200]
+                if text and SAFE_LOG_TEXT.fullmatch(text) and not SECRET_HINT.search(text):
+                    print("MANAGERLOG   launcher: " + text, file=sys.stderr)
+                elif text:
+                    print("MANAGERLOG   launcher: unprintable", file=sys.stderr)
     sys.stderr.flush()
 
 
