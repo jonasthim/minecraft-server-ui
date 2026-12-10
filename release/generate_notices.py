@@ -178,6 +178,11 @@ def generate(root):
     for source in ('deploy/linux/NOTICE', 'internal/mapdata/testdata/LZ4-LICENSE.txt'):
         components.append(({'ecosystem': 'copied-notice', 'name': source,
                             'version': 'repository'}, [(source, read_notice(root / source))]))
+    # Self-hosted fonts embedded in the UI bundle (Geist, Geist Mono; OFL-1.1).
+    fonts = 'web/public/fonts/OFL.txt'
+    components.append(({'ecosystem': 'bundled-font', 'name': 'Geist and Geist Mono',
+                        'version': '1.7.2', 'license': 'OFL-1.1'},
+                       [(fonts, read_notice(root / fonts))]))
     components.sort(key=lambda c: (c[0]['ecosystem'], c[0]['name'], c[0]['version'],
                                    c[0].get('location', '')))
     inventory = {'schema_version': 1,

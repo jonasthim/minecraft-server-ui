@@ -120,7 +120,7 @@ class NoticeTests(unittest.TestCase):
 
     def test_deterministic_output_has_no_host_paths(self):
         for source in ('go.mod', 'go.sum', 'web/package-lock.json', 'deploy/linux/NOTICE',
-                       'internal/mapdata/testdata/LZ4-LICENSE.txt'):
+                       'internal/mapdata/testdata/LZ4-LICENSE.txt', 'web/public/fonts/OFL.txt'):
             path = self.root / source
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(LEGAL_TEXT)

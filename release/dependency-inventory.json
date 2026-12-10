@@ -24,6 +24,19 @@
   },
   "components": [
     {
+      "ecosystem": "bundled-font",
+      "name": "Geist and Geist Mono",
+      "version": "1.7.2",
+      "license": "OFL-1.1",
+      "notices": [
+        {
+          "file": "web/public/fonts/OFL.txt",
+          "sha256": "5310a9d550c167ad8046b5a67ebeb7fb94c722ddc3b27067fc41f8a43e791b50",
+          "bytes": 4294
+        }
+      ]
+    },
+    {
       "ecosystem": "copied-notice",
       "name": "deploy/linux/NOTICE",
       "version": "repository",
