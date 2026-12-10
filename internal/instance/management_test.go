@@ -80,6 +80,9 @@ func TestManagementPrivateReservationMaterializationAndRetry(t *testing.T) {
 	if !strings.Contains(string(body), "management-server-secret="+cfg.Secret) || !strings.Contains(string(body), "management-server-host=127.0.0.1") {
 		t.Fatal("private configuration not retained")
 	}
+	if _, err = s.Create(ctx, admin, draft("squatter", ReservedManagerPort)); domain.AsError(err).Code != domain.CodePortInUse {
+		t.Fatalf("manager port create: %v", err)
+	}
 	if _, err = s.Create(ctx, admin, draft("collision", cfg.Port)); domain.AsError(err).Code != domain.CodePortInUse {
 		t.Fatalf("cross-kind create: %v", err)
 	}

@@ -64,13 +64,12 @@ func readChecked(ctx context.Context, root *os.Root, name string, max int64) ([]
 	if !before.Mode().IsRegular() || before.Size() < 1 || before.Size() > max {
 		return nil, errors.New("unsafe or oversized update state file")
 	}
-	f, err := root.Open(name)
+	f, opened, err := openRegularState(root, name)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	opened, err := f.Stat()
-	if err != nil || !os.SameFile(before, opened) {
+	if !os.SameFile(before, opened) {
 		return nil, errors.New("update state changed while opening")
 	}
 	b, err := io.ReadAll(io.LimitReader(contextReader{ctx, f}, max+1))
@@ -82,6 +81,24 @@ func readChecked(ctx context.Context, root *os.Root, name string, max int64) ([]
 		return nil, errors.New("update state changed while reading")
 	}
 	return b, nil
+}
+
+// openRegularState opens name without blocking and requires the handle itself
+// to be a regular file. A service-account swap to a FIFO between Lstat and open
+// therefore fails instead of hanging root. os.Root opens every component with
+// O_NOFOLLOW but resolves in-root symlinks itself, so callers must still bind
+// the handle to their earlier Lstat with os.SameFile (readChecked does).
+func openRegularState(root *os.Root, name string) (*os.File, os.FileInfo, error) {
+	f, err := root.OpenFile(name, stateReadFlags, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, errors.New("update state file is not a regular file")
+	}
+	return f, info, nil
 }
 func ReadChallenge(ctx context.Context, dataDir string) (Challenge, error) {
 	var c Challenge

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -346,4 +347,51 @@ func linuxAssetIndex(role linuxAssetRole) int {
 		}
 	}
 	return -1
+}
+
+func TestLinuxControlFileOpenRejectsFIFOWithoutBlocking(t *testing.T) {
+	dir := t.TempDir()
+	if err := syscall.Mkfifo(filepath.Join(dir, "maintenance-drained.json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "regular.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	principal := linuxPrincipal{UID: uint32(os.Getuid()), GID: uint32(os.Getgid())}
+	done := make(chan error, 2)
+	go func() {
+		// Models the Lstat-to-open swap: opening the FIFO itself must not block.
+		file, err := openLinuxControlFile(root, "maintenance-drained.json")
+		if err == nil {
+			info, statErr := file.Stat()
+			_ = file.Close()
+			if statErr == nil && !info.Mode().IsRegular() {
+				err = errors.New("rejected non-regular handle")
+			}
+		}
+		done <- err
+	}()
+	go func() {
+		_, err := readLinuxControlFile(context.Background(), root, "maintenance-drained.json", principal, 4096)
+		done <- err
+	}()
+	for range 2 {
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("FIFO accepted as a maintenance control file")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("FIFO control file blocked the root reader")
+		}
+	}
+	file, err := readLinuxControlFile(context.Background(), root, "regular.json", principal, 4096)
+	if err != nil || string(file.body) != "{}" {
+		t.Fatalf("regular control file rejected: %v", err)
+	}
 }

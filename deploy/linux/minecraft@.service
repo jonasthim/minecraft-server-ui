@@ -47,6 +47,14 @@ LockPersonality=true
 CapabilityBoundingSet=
 AmbientCapabilities=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# Game code runs as the manager account. Deny binding the manager port so a mod
+# cannot squat it while the manager restarts (IPv4 and IPv6, every address).
+# 8080 is the only manager port native self-update and installer maintenance
+# accept (any other MINECRAFT_UI_ADDR is refused), and SocketBindDeny= cannot
+# take the port from an environment file. A per-instance drop-in is not an
+# option: the supervisor rejects game units with any DropInPaths. The updater
+# and installer readiness gates also prove socket ownership by MainPID.
+SocketBindDeny=tcp:8080
 SystemCallArchitectures=native
 # Defense in depth; PrivateUsers provides the cross-process capability boundary.
 SystemCallFilter=~@debug

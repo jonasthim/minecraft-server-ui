@@ -697,18 +697,12 @@ func (d windowsDriver) WaitHealthy(ctx context.Context, installed Installed, non
 	client := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("health redirect forbidden") }}
 	defer client.CloseIdleConnections()
 	for {
-		if _, err := verifiedServicePID("MinecraftUI", filepath.Join(d.paths.Bin, d.paths.Binary)); err == nil {
-			req, _ := http.NewRequestWithContext(deadline, http.MethodGet, "http://127.0.0.1:8080/internal/update-ready", nil)
-			req.Header.Set("Authorization", "Bearer "+nonce)
-			resp, err := client.Do(req)
-			if err == nil {
-				body, e := io.ReadAll(io.LimitReader(resp.Body, 4097))
-				resp.Body.Close()
-				var report Readiness
-				if e == nil && len(body) <= 4096 && resp.StatusCode == 200 && strictJSON(body, &report) == nil && report.Format == 1 && report.Status == "ready" && report.Version == installed.Version && report.Schema == installed.Schema && report.ExecutableSHA256 == installed.SHA256 {
-					return nil
-				}
-			}
+		ready, err := d.readyOnce(deadline, client, installed, nonce)
+		if ready {
+			return nil
+		}
+		if errors.Is(err, errForeignManagerListener) {
+			return fmt.Errorf("Windows manager readiness gate failed: %w", err)
 		}
 		select {
 		case <-deadline.Done():
@@ -716,6 +710,43 @@ func (d windowsDriver) WaitHealthy(ctx context.Context, installed Installed, non
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
+}
+
+// readyOnce performs one readiness attempt. Before the nonce is sent and
+// again before the answer is accepted, every listener on the manager port must
+// be owned by the verified service PID; any other owner fails closed.
+func (d windowsDriver) readyOnce(ctx context.Context, client *http.Client, installed Installed, nonce string) (bool, error) {
+	image := filepath.Join(d.paths.Bin, d.paths.Binary)
+	pid, err := verifiedServicePID("MinecraftUI", image)
+	if err != nil {
+		return false, err
+	}
+	if err := verifyManagerListener(ctx, windowsListenerScan, managerReadinessPort, int(pid)); err != nil {
+		return false, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:8080/internal/update-ready", nil)
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("Authorization", "Bearer "+nonce)
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, err
+	}
+	body, e := io.ReadAll(io.LimitReader(resp.Body, 4097))
+	resp.Body.Close()
+	var report Readiness
+	if !(e == nil && len(body) <= 4096 && resp.StatusCode == 200 && strictJSON(body, &report) == nil && report.Format == 1 && report.Status == "ready" && report.Version == installed.Version && report.Schema == installed.Schema && report.ExecutableSHA256 == installed.SHA256) {
+		return false, errors.New("Windows manager readiness response rejected")
+	}
+	after, err := verifiedServicePID("MinecraftUI", image)
+	if err != nil || after != pid {
+		return false, errors.New("Windows manager service generation changed during readiness")
+	}
+	if err := verifyManagerListener(ctx, windowsListenerScan, managerReadinessPort, int(pid)); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 type windowsUpdater struct {

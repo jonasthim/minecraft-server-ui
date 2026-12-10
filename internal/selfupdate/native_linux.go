@@ -106,7 +106,11 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-type linuxDriver struct{ paths nativePaths }
+type linuxDriver struct {
+	paths nativePaths
+	// listeners overrides the /proc manager-port ownership scan in tests.
+	listeners listenerScan
+}
 
 func (d linuxDriver) ActivationFailure(stage string) {
 	// The worker supplies an allowlisted fixed stage, never raw error text.
@@ -417,22 +421,17 @@ func (d linuxDriver) WaitHealthy(ctx context.Context, installed Installed, nonce
 	defer cancel()
 	client := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("health redirects forbidden") }}
 	defer client.CloseIdleConnections()
+	scan := d.listeners
+	if scan == nil {
+		scan = procListenerScan("/proc")
+	}
 	for {
-		if err := d.serviceImage(deadline, installed); err == nil {
-			req, err := http.NewRequestWithContext(deadline, http.MethodGet, "http://127.0.0.1:8080/internal/update-ready", nil)
-			if err != nil {
-				return err
-			}
-			req.Header.Set("Authorization", "Bearer "+nonce)
-			resp, err := client.Do(req)
-			if err == nil {
-				body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4097))
-				resp.Body.Close()
-				var ready Readiness
-				if readErr == nil && len(body) <= 4096 && resp.StatusCode == 200 && strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json") && strictJSON(body, &ready) == nil && ready.Format == 1 && ready.Status == "ready" && ready.Version == installed.Version && ready.Schema == installed.Schema && ready.ExecutableSHA256 == installed.SHA256 {
-					return nil
-				}
-			}
+		ready, err := d.readyOnce(deadline, client, scan, installed, nonce)
+		if ready {
+			return nil
+		}
+		if errors.Is(err, errForeignManagerListener) {
+			return fmt.Errorf("candidate manager readiness gate failed: %w", err)
 		}
 		select {
 		case <-deadline.Done():
@@ -441,24 +440,61 @@ func (d linuxDriver) WaitHealthy(ctx context.Context, installed Installed, nonce
 		}
 	}
 }
-func (d linuxDriver) serviceImage(ctx context.Context, installed Installed) error {
+
+// readyOnce performs one readiness attempt. Game units share the manager
+// account, so the socket on the manager port must be proven to belong to the
+// verified MainPID before the nonce is sent, and again before the answer is
+// accepted. A listener owned by any other process fails closed.
+func (d linuxDriver) readyOnce(ctx context.Context, client *http.Client, scan listenerScan, installed Installed, nonce string) (bool, error) {
+	pid, err := d.serviceImage(ctx, installed)
+	if err != nil {
+		return false, err
+	}
+	if err := verifyManagerListener(ctx, scan, managerReadinessPort, pid); err != nil {
+		return false, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:8080/internal/update-ready", nil)
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("Authorization", "Bearer "+nonce)
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, err
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4097))
+	resp.Body.Close()
+	var ready Readiness
+	if !(readErr == nil && len(body) <= 4096 && resp.StatusCode == 200 && strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json") && strictJSON(body, &ready) == nil && ready.Format == 1 && ready.Status == "ready" && ready.Version == installed.Version && ready.Schema == installed.Schema && ready.ExecutableSHA256 == installed.SHA256) {
+		return false, errors.New("manager readiness response rejected")
+	}
+	after, err := d.serviceImage(ctx, installed)
+	if err != nil || after != pid {
+		return false, errors.New("manager service generation changed during readiness")
+	}
+	if err := verifyManagerListener(ctx, scan, managerReadinessPort, pid); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+func (d linuxDriver) serviceImage(ctx context.Context, installed Installed) (int, error) {
 	out, err := runFixed(ctx, "/usr/bin/systemctl", "show", "--property=MainPID", "--value", "minecraft-ui.service")
 	if err != nil {
-		return err
+		return 0, err
 	}
 	pid, err := strconv.Atoi(strings.TrimSpace(string(out)))
 	if err != nil || pid < 1 {
-		return errors.New("manager service generation unavailable")
+		return 0, errors.New("manager service generation unavailable")
 	}
 	running, err := os.Stat("/proc/" + strconv.Itoa(pid) + "/exe")
 	if err != nil {
-		return err
+		return 0, err
 	}
 	current, err := os.Stat(filepath.Join(d.paths.Bin, d.paths.Binary))
 	if err != nil || !os.SameFile(running, current) {
-		return errors.New("manager service executable generation mismatch")
+		return 0, errors.New("manager service executable generation mismatch")
 	}
-	return nil
+	return pid, nil
 }
 
 // RunNativeUpdater is a separate root-only entrypoint. It never accepts paths,
@@ -601,7 +637,7 @@ func RunNativeUpdater(ctx context.Context, args []string, out io.Writer) error {
 	if err := protectedFile(bin, paths.Binary); err != nil {
 		return err
 	}
-	worker := activationWorker{state: state, bin: bin, binary: paths.Binary, driver: linuxDriver{paths}}
+	worker := activationWorker{state: state, bin: bin, binary: paths.Binary, driver: linuxDriver{paths: paths}}
 	switch args[0] {
 	case "run":
 		if len(args) != 2 || !validHash(args[1]) {

@@ -80,12 +80,12 @@ func readLinuxControlFile(ctx context.Context, root *os.Root, name string, princ
 	if err := checkControlFileIdentity(info, principal, max); err != nil {
 		return result, err
 	}
-	file, err := root.Open(name)
+	file, err := openLinuxControlFile(root, name)
 	if err != nil {
 		return result, err
 	}
 	opened, err := file.Stat()
-	if err != nil || !os.SameFile(info, opened) {
+	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
 		_ = file.Close()
 		return result, errors.New("maintenance control file identity changed")
 	}
@@ -96,6 +96,13 @@ func readLinuxControlFile(ctx context.Context, root *os.Root, name string, princ
 		return result, errors.Join(errors.New("maintenance control file read failed"), readErr, closeErr, statErr)
 	}
 	return linuxControlFile{info: info, body: body}, nil
+}
+
+// openLinuxControlFile never blocks on a FIFO the manager account swapped in
+// after Lstat. Callers fstat the handle, require a regular file and bind it to
+// the Lstat identity, which also defeats a swap to an in-root symlink.
+func openLinuxControlFile(root *os.Root, name string) (*os.File, error) {
+	return root.OpenFile(name, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 }
 
 func checkControlFileIdentity(info os.FileInfo, principal linuxPrincipal, max int64) error {
@@ -419,17 +426,20 @@ func (d *linuxInstallDriver) waitMaintenanceReady(ctx context.Context, tx transa
 	for {
 		status, err := d.inspectService(deadline)
 		if err == nil && linuxStatusActive(status) && requireLinuxManagerImage(deadline, *intent.Target) == nil {
-			request, reqErr := http.NewRequestWithContext(deadline, http.MethodGet, "http://127.0.0.1:8080/internal/maintenance-ready", nil)
-			if reqErr == nil {
-				request.Header.Set("Authorization", "Bearer "+intent.Nonce)
-				response, reqErr := client.Do(request)
-				if reqErr == nil {
-					body, readErr := io.ReadAll(io.LimitReader(response.Body, 4097))
-					closeErr := response.Body.Close()
-					var ready selfupdate.MaintenanceReadiness
-					if readErr == nil && closeErr == nil && len(body) <= 4096 && response.StatusCode == http.StatusOK && strings.HasPrefix(response.Header.Get("Content-Type"), "application/json") && decodeLinuxStrictJSON(body, 4096, &ready) == nil && ready.Format == 1 && ready.OperationID == tx.ID && ready.Status == "ready" && ready.Image.Version == intent.Target.Version && ready.Image.Schema == intent.Target.Schema && ready.Image.SHA256 == intent.Target.SHA256 {
-						return nil
-					}
+			// The manager account also runs game units: prove the manager port is
+			// held by the service MainPID before sending the nonce and again
+			// before accepting the answer. Any other owner fails closed.
+			listenerErr := selfupdate.VerifyLinuxManagerListener(deadline, status.MainPID)
+			if selfupdate.IsForeignManagerListener(listenerErr) {
+				return fmt.Errorf("manager maintenance readiness gate failed: %w", listenerErr)
+			}
+			if listenerErr == nil && d.requestMaintenanceReady(deadline, client, tx, intent) {
+				listenerErr = selfupdate.VerifyLinuxManagerListener(deadline, status.MainPID)
+				if selfupdate.IsForeignManagerListener(listenerErr) {
+					return fmt.Errorf("manager maintenance readiness gate failed: %w", listenerErr)
+				}
+				if listenerErr == nil {
+					return nil
 				}
 			}
 		}
@@ -439,6 +449,22 @@ func (d *linuxInstallDriver) waitMaintenanceReady(ctx context.Context, tx transa
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
+}
+
+func (d *linuxInstallDriver) requestMaintenanceReady(ctx context.Context, client *http.Client, tx transaction, intent linuxIntent) bool {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:8080/internal/maintenance-ready", nil)
+	if err != nil {
+		return false
+	}
+	request.Header.Set("Authorization", "Bearer "+intent.Nonce)
+	response, err := client.Do(request)
+	if err != nil {
+		return false
+	}
+	body, readErr := io.ReadAll(io.LimitReader(response.Body, 4097))
+	closeErr := response.Body.Close()
+	var ready selfupdate.MaintenanceReadiness
+	return readErr == nil && closeErr == nil && len(body) <= 4096 && response.StatusCode == http.StatusOK && strings.HasPrefix(response.Header.Get("Content-Type"), "application/json") && decodeLinuxStrictJSON(body, 4096, &ready) == nil && ready.Format == 1 && ready.OperationID == tx.ID && ready.Status == "ready" && ready.Image.Version == intent.Target.Version && ready.Image.Schema == intent.Target.Schema && ready.Image.SHA256 == intent.Target.SHA256
 }
 
 func (d *linuxInstallDriver) provisionAccountAndData(ctx context.Context, intent linuxIntent) (linuxPrincipal, error) {

@@ -177,7 +177,16 @@ func audit(ctx context.Context, tx *sql.Tx, actor domain.User, id, action string
 	}
 	return nil
 }
+
+// ReservedManagerPort is the manager's native-service port. Game processes
+// are denied binding it (minecraft@.service SocketBindDeny) so mod code
+// cannot squat the manager listener, so no instance may claim it.
+const ReservedManagerPort = 8080
+
 func portFree(ctx context.Context, tx *sql.Tx, id string, port int) error {
+	if port == ReservedManagerPort {
+		return domain.E(domain.CodePortInUse, "TCP port 8080 is reserved for the manager")
+	}
 	var exists int
 	err := tx.QueryRowContext(ctx, `SELECT 1 FROM instance_tcp_ports WHERE port=? AND NOT(instance_id=? AND kind='game')`, port, id).Scan(&exists)
 	if err == nil {

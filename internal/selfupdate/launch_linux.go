@@ -287,7 +287,7 @@ func recoverLinux(ctx context.Context, paths nativePaths) error {
 		return err
 	}
 	defer bin.Close()
-	return recoverLinuxAt(ctx, paths, state, bin, linuxDriver{paths}, func(ctx context.Context) error {
+	return recoverLinuxAt(ctx, paths, state, bin, linuxDriver{paths: paths}, func(ctx context.Context) error {
 		if _, err := LoadNativeTrust(ctx); err != nil {
 			return err
 		}
