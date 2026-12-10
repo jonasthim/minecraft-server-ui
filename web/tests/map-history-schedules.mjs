@@ -2,8 +2,11 @@
 // npm --prefix web run dev -- --host 127.0.0.1 --port 15531 --strictPort
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright-core';
-const base = process.env.TASK31C_URL || 'http://127.0.0.1:15531';
+import { baseUrl, captureFailures, screenshotDir } from './support.mjs';
+const base = baseUrl('TASK31C_URL', 'http://127.0.0.1:15531');
+const shots = screenshotDir('map-history-schedules');
 const browser = await chromium.launch({ headless: true });
+const captureFailure = captureFailures(browser, 'map-history-schedules');
 const results = [];
 try {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
@@ -65,7 +68,7 @@ try {
   await page.getByRole('combobox', { name: 'Saved dimension' }).click(); await page.getByRole('option', { name: /minecraft:the_nether/ }).click();
   await center(0, 0).waitFor();
   assert.equal(await page.getByRole('combobox', { name: 'Map zoom', exact: true }).inputValue(), '1× zoom');
-  await page.screenshot({ path: '/home/thim/.cache/dilla-tmp/task31c-map-mobile.png', fullPage: true });
+  await page.screenshot({ path: shots + '/task31c-map-mobile.png', fullPage: true });
   results.push('390px CSS-scaled pointer drag, zoom mapping, keyboard pan and dimension reset');
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   assert.equal(await map.evaluate(el => getComputedStyle(el).touchAction), 'pan-y');
@@ -97,7 +100,7 @@ try {
   await center(0, 0).waitFor(); releaseView();
   await page.getByText(/Fixture minecraft:overworld/).waitFor({ state: 'attached' });
   await map.focus(); await page.keyboard.press('+'); await page.keyboard.press('ArrowDown'); await center(0, 1).waitFor();
-  await page.screenshot({ path: '/home/thim/.cache/dilla-tmp/task31c-map-desktop.png', fullPage: true });
+  await page.screenshot({ path: shots + '/task31c-map-desktop.png', fullPage: true });
   results.push('desktop CSS scaling, pointer cancellation, world-bound clamping, dimension and instance stale fences, touch opt-in');
   await page.goto(base + '/instances/alpha/game-events');
   await page.getByRole('textbox', { name: 'Player name contains' }).fill('Alice');
@@ -106,7 +109,7 @@ try {
   await page.getByText('No loaded observations match these filters.').waitFor();
   await page.getByText(/Loaded source coverage has gaps/).waitFor();
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-  await page.screenshot({ path: '/home/thim/.cache/dilla-tmp/task31c-events-filters.png', fullPage: true });
+  await page.screenshot({ path: shots + '/task31c-events-filters.png', fullPage: true });
   await page.getByRole('button', { name: 'Reset event filters' }).click();
   await page.getByRole('button', { name: 'Load more retained observations' }).click();
   await page.getByText(/Showing 3 of 3 loaded observations/).waitFor();
@@ -171,7 +174,7 @@ try {
   await page.getByRole('combobox', { name: 'Action', exact: true }).click(); await page.getByRole('option', { name: 'Restart with countdown', exact: true }).click();
   assert.equal(await page.getByLabel(/^Countdown in seconds/).inputValue(), '300');
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-  await page.screenshot({ path: '/home/thim/.cache/dilla-tmp/task31c-schedule-mobile.png', fullPage: true });
+  await page.screenshot({ path: shots + '/task31c-schedule-mobile.png', fullPage: true });
   await page.getByRole('button', { name: 'Save disabled schedule', exact: true }).click();
   assert.deepEqual(mutations, [{ name: 'Fixture backup', enabled: false, action: 'restart', expression: '30 4 * * *', timezone: 'UTC', countdown_seconds: 300 }]);
   scheduleRecords = [{ id: 'other-owner', actor_id: 2, name: 'Another operator schedule', enabled: false, expression: '0 3 * * *', timezone: 'UTC', action: 'restart', countdown_seconds: 300 }];
@@ -184,4 +187,4 @@ try {
   assert.deepEqual(errors, []);
   results.push('presets, manual expression, timezone preview, five-minute restart default, disabled mutation and viewer gate');
   console.log(JSON.stringify({ evidence: 'intercepted client behavior only', results }, null, 2));
-} finally { await browser.close(); }
+} catch (error) { await captureFailure(error); throw error; } finally { await browser.close(); }

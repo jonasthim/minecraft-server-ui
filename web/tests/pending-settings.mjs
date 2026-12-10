@@ -1,11 +1,12 @@
 // Intercepted shipping-client fixtures; no backend, service, game or DB qualification.
 // TASK31D2_URL=http://127.0.0.1:15232 node web/tests/pending-settings.mjs
 import assert from 'node:assert/strict';
-import { mkdir } from 'node:fs/promises';
 import { chromium } from 'playwright-core';
-const base=process.env.TASK31D2_URL??'http://127.0.0.1:15232';
-const shots='/tmp/task31d2-ui';await mkdir(shots,{recursive:true});
+import { baseUrl, captureFailures, screenshotDir } from './support.mjs';
+const base = baseUrl('TASK31D2_URL', 'http://127.0.0.1:15232');
+const shots=screenshotDir('pending-settings');
 const browser=await chromium.launch({headless:true});
+const captureFailure = captureFailures(browser, 'pending-settings');
 try{
  const context=await browser.newContext({viewport:{width:390,height:844}});const page=await context.newPage();page.setDefaultTimeout(5000);page.setDefaultNavigationTimeout(30000);
  const errors=[];page.on('pageerror',error=>errors.push(error.message));
@@ -122,4 +123,4 @@ try{
  console.log('PASS: running draft save via CSRF, false/unknown properties, active separation, pending/direct edit guard, failure and 409 preserved edits, explicit stale re-save, discard confirmation/CAS, consumed draft active refresh, instance/account/role delayed reads/saves, viewer/operator, read failure, 390px and keyboard. Intercepted fixtures only.');
  }
  await context.close();
-}finally{await browser.close();}
+} catch (error) { await captureFailure(error); throw error; } finally { await browser.close(); }

@@ -1,12 +1,12 @@
 // Intercepted fixtures only, no game, services, EULA or real archives.
 // TASK31D_URL=http://127.0.0.1:15231 node web/tests/backup-retention.mjs
 import assert from 'node:assert/strict';
-import { mkdir } from 'node:fs/promises';
 import { chromium } from 'playwright-core';
-const base = process.env.TASK31D_URL ?? 'http://127.0.0.1:15231';
-const shots = process.env.TASK31D_SCREENSHOTS ?? '/tmp/task31d-retention';
-await mkdir(shots, { recursive: true });
+import { baseUrl, captureFailures, screenshotDir } from './support.mjs';
+const base = baseUrl('TASK31D_URL', 'http://127.0.0.1:15231');
+const shots = screenshotDir('backup-retention', 'TASK31D_SCREENSHOTS');
 const browser = await chromium.launch({ headless: true });
+const captureFailure = captureFailures(browser, 'backup-retention');
 try {
  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
  const page = await context.newPage();page.setDefaultTimeout(5000);const errors=[];page.on('pageerror',err=>errors.push(err.message));
@@ -98,4 +98,4 @@ try {
  assert.deepEqual(errors,[]);
  console.log('PASS: defaults, zero limits, save/reset, preserved failed/stale edits, CAS reload, role visibility, instance/account/role read/save cancellation, keyboard and 390px. Intercepted fixtures only.');
  await context.close();
-}finally{await browser.close();}
+} catch (error) { await captureFailure(error); throw error; } finally { await browser.close(); }

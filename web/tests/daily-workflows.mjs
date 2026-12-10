@@ -3,8 +3,10 @@
 // node web/tests/daily-workflows.mjs
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright-core';
-const base = process.env.DAILY_WORKFLOWS_URL || 'http://127.0.0.1:15331';
+import { baseUrl, captureFailures } from './support.mjs';
+const base = baseUrl('DAILY_WORKFLOWS_URL', 'http://127.0.0.1:15331');
 const browser = await chromium.launch({ headless: true });
+const captureFailure = captureFailures(browser, 'daily-workflows');
 const results = [];
 try {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
@@ -110,4 +112,4 @@ try {
   results.push('observed UUID/name prefill, name-only clears UUID, unknown refusal, exact operation link, instance/role clears actions, 390px no overflow');
   await context.close();
   console.log(JSON.stringify({ evidence: 'intercepted shipping UI only', results }, null, 2));
-} finally { await browser.close(); }
+} catch (error) { await captureFailure(error); throw error; } finally { await browser.close(); }

@@ -2,9 +2,11 @@
 // node web/tests/lifecycle-terminal-refresh.mjs
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright-core';
+import { baseUrl, captureFailures } from './support.mjs';
 
-const base = process.env.LIFECYCLE_CHECK_URL ?? 'http://127.0.0.1:15173';
+const base = baseUrl('LIFECYCLE_CHECK_URL', 'http://127.0.0.1:15173');
 const browser = await chromium.launch({ headless: true });
+const captureFailure = captureFailures(browser, 'lifecycle-terminal-refresh');
 const results = [];
 try {
   for (const scenario of ['success', 'lifecycle failure', 'detail failure']) {
@@ -93,4 +95,4 @@ try {
     await context.close();
   }
   console.log(JSON.stringify(results, null, 2));
-} finally { await browser.close(); }
+} catch (error) { await captureFailure(error); throw error; } finally { await browser.close(); }

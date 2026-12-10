@@ -3,8 +3,11 @@
 // node web/tests/content-workflows.mjs
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright-core';
-const base = process.env.CONTENT_WORKFLOWS_URL || 'http://127.0.0.1:15431';
+import { baseUrl, captureFailures, screenshotDir } from './support.mjs';
+const base = baseUrl('CONTENT_WORKFLOWS_URL', 'http://127.0.0.1:15431');
+const shots = screenshotDir('content-workflows');
 const browser = await chromium.launch({ headless: true });
+const captureFailure = captureFailures(browser, 'content-workflows');
 const results = [];
 try {
  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
@@ -127,7 +130,7 @@ try {
  await page.getByRole('button', { name: 'Return and re-preview parent', exact: true }).click();
  await page.getByRole('heading', { name: 'Review install', exact: true }).waitFor();
  assert.deepEqual(mutations.at(-1), mutations[0]);
- await page.screenshot({ path: '/tmp/task31b-dependency-mobile.png', fullPage: true });
+ await page.screenshot({ path: shots + '/task31b-dependency-mobile.png', fullPage: true });
  results.push('unknown identities/cycles/incompatibilities explained, optional explicit navigation, installed enable preview, exact incompatible release blocked');
  // Resolve the remaining publisher metadata in the fixture, then finish the
  // actual guided parent flow. Retained previews drive automatic blockers here,
@@ -196,7 +199,7 @@ try {
  await page.getByRole('alert').filter({ hasText: 'Fixture pack failure' }).waitFor();
  await page.clock.install(); const terminalReads = calls.filter(call => call === '/jobs/pack-job').length; await page.clock.runFor(6000);
  assert.equal(calls.filter(call => call === '/jobs/pack-job').length, terminalReads, 'terminal job must stop polling');
- await page.screenshot({ path: '/tmp/task31b-pack-mobile.png', fullPage: true });
+ await page.screenshot({ path: shots + '/task31b-pack-mobile.png', fullPage: true });
  await page.getByRole('button', { name: 'Back to results', exact: true }).click();
  pending = startHold(); await page.getByRole('button', { name: 'Next projects', exact: true }).click(); await pending;
  await page.getByRole('combobox', { name: 'Pack publisher', exact: true }).click(); await page.getByRole('option', { name: 'CurseForge', exact: true }).click();
@@ -227,4 +230,4 @@ try {
  console.log(JSON.stringify({ evidence: 'intercepted shipping UI only', results }, null, 2));
  await context.close();
  }
-} finally { await browser.close(); }
+} catch (error) { await captureFailure(error); throw error; } finally { await browser.close(); }

@@ -1,8 +1,11 @@
 // Intercepted API/stream browser evidence, not a real game or native-service qualification.
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright-core';
-const base = process.env.CONSOLE_CHECK_URL ?? 'http://127.0.0.1:15175';
+import { baseUrl, captureFailures, screenshotDir } from './support.mjs';
+const base = baseUrl('CONSOLE_CHECK_URL', 'http://127.0.0.1:15175');
+const shots = screenshotDir('console-parity');
 const browser = await chromium.launch({ headless: true });
+const captureFailure = captureFailures(browser, 'console-parity');
 const state = { logs_available: true, process_running: false, ready_for_use: false, reason: 'Intercepted fixture: stopped server', logs_reason: '' };
 const line = (id, message = `line ${id}`) => ({ id, message, created_at: '2026-10-17T00:00:00Z', gap: false });
 try {
@@ -134,7 +137,7 @@ try {
   assert.equal(await page.getByLabel('Follow live output').isChecked(), false);
   await page.keyboard.press('Space');
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-  await page.screenshot({ path: '/home/thim/.cache/dilla-tmp/task27-console-mobile.png', fullPage: true });
+  await page.screenshot({ path: shots + '/task27-console-mobile.png', fullPage: true });
   // Accelerate the browser's timeout signal for a deterministic held HTTP request.
   // This exercises production timeout handling without waiting fifteen real seconds.
   await page.evaluate(() => { const nativeTimeout = AbortSignal.timeout.bind(AbortSignal); window.restoreTimeout = () => { AbortSignal.timeout = nativeTimeout; }; AbortSignal.timeout = () => nativeTimeout(50); });
@@ -183,4 +186,4 @@ try {
   assert.ok(requests.some(path => path.includes('after=500')));
   console.log('PASS intercepted console: filter/order, safe semantic lines, scroll/follow/pause, retained paging/export scope, cancelled wrong-instance export, duplicate reconnect snapshot, 4MiB limit, malformed rejection, 390px keyboard, operator command acknowledgement, stale readiness, finite history/export timeouts, empty/failure');
   await context.close();
-} finally { await browser.close(); }
+} catch (error) { await captureFailure(error); throw error; } finally { await browser.close(); }

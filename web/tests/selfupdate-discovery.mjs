@@ -3,12 +3,13 @@
 // TASK32A_URL=http://127.0.0.1:15174 node web/tests/selfupdate-discovery.mjs
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright-core';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { baseUrl, captureFailures, screenshotDir } from './support.mjs';
+import { writeFile } from 'node:fs/promises';
 
-const base = process.env.TASK32A_URL ?? 'http://127.0.0.1:15174';
-const shots = process.env.TASK32A_SCREENSHOTS ?? '/home/thim/.cache/dilla-tmp/task32a-browser';
-await mkdir(shots, { recursive: true });
+const base = baseUrl('TASK32A_URL', 'http://127.0.0.1:15174');
+const shots = screenshotDir('selfupdate-discovery', 'TASK32A_SCREENSHOTS');
 const browser = await chromium.launch({ headless: true });
+const captureFailure = captureFailures(browser, 'selfupdate-discovery');
 const results = [];
 const filter = process.env.TASK32A_FILTER ? new RegExp(process.env.TASK32A_FILTER) : null;
 const hash = 'a'.repeat(64);
@@ -271,4 +272,4 @@ try {
   const report = JSON.stringify({ interceptionOnly: true, results, screenshots: shots }, null, 2);
   await writeFile(shots + '/results.json', report + '\n');
   console.log(report);
-} finally { await browser.close(); }
+} catch (error) { await captureFailure(error); throw error; } finally { await browser.close(); }

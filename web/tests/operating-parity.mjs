@@ -2,12 +2,12 @@
 // and intercepted telemetry is explicitly separate from real game qualification.
 // TASK26_URL=http://127.0.0.1:15226 node web/tests/operating-parity.mjs
 import assert from 'node:assert/strict';
-import { mkdir } from 'node:fs/promises';
 import { chromium } from 'playwright-core';
-const base = process.env.TASK26_URL ?? 'http://127.0.0.1:15226';
-const shots = process.env.TASK26_SCREENSHOTS ?? '/tmp/task26-screenshots';
-await mkdir(shots, { recursive: true });
+import { baseUrl, captureFailures, screenshotDir } from './support.mjs';
+const base = baseUrl('TASK26_URL', 'http://127.0.0.1:15226');
+const shots = screenshotDir('operating-parity', 'TASK26_SCREENSHOTS');
 const browser = await chromium.launch({ headless: true });
+const captureFailure = captureFailures(browser, 'operating-parity');
 const results = [];
 try {
   if (process.env.TASK26_ACTUAL === '1') {
@@ -54,7 +54,7 @@ try {
     await page.getByRole('navigation', { name: 'Server features' }).getByRole('link', { name: 'Console', exact: true }).click();
     await page.getByText('No captured output', { exact: false }).waitFor();
     await page.evaluate(() => scrollTo(0, 0));
-    await page.screenshot({ path: '/home/thim/.cache/dilla-tmp/task27-console-actual-empty.png', fullPage: true });
+    await page.screenshot({ path: shots + '/task27-console-actual-empty.png', fullPage: true });
     console.log('ACTUAL_CONSOLE_OBSERVATIONS:', await page.locator('main').innerText());
     await page.getByRole('button', { name: 'Open navigation' }).click();
     await page.getByRole('combobox', { name: 'Selected server', exact: true }).click();
@@ -141,4 +141,4 @@ try {
   results.push({ serializedSlowLifecycleReads: lifecycleReadsHeld, roleSwitchClearedAdminDialog: true, intercepted: 'partial fleet, process/readiness distinction, gap chart, delayed Alpha response after sidebar switch, stale Beta roster, 390px', maxConcurrentMetricRequests: maximum, errors });
   await context.close();
   console.log(JSON.stringify({ results, screenshots: shots }, null, 2));
-} finally { await browser.close(); }
+} catch (error) { await captureFailure(error); throw error; } finally { await browser.close(); }
