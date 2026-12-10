@@ -115,6 +115,53 @@ jobs:
         if: runner.os == 'Linux'
         run: make check-notices
 
+  browser:
+    # Intercepted-API browser suites (web/tests/*.mjs) against the production
+    # build served by vite preview. Fixture evidence only, not game qualification.
+    name: Browser suites
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: web
+    env:
+      WEB_TEST_URL: http://127.0.0.1:4173
+      BROWSER_SCREENSHOTS: ${{ github.workspace }}/browser-screenshots
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install frontend dependencies
+        run: npm ci
+      - name: Install Chromium for playwright-core
+        run: npx playwright install --with-deps chromium
+      - name: Build frontend
+        run: npm run build
+      - name: Serve production build
+        run: |
+          nohup npx vite preview --host 127.0.0.1 --port 4173 --strictPort > "$RUNNER_TEMP/preview.log" 2>&1 &
+          for attempt in $(seq 1 30); do
+            if curl -fsS -o /dev/null "$WEB_TEST_URL/"; then exit 0; fi
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/preview.log"
+          exit 1
+      - name: Run browser suites
+        run: npm run test:browser
+      - name: Upload screenshots
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-screenshots
+          path: browser-screenshots
+          if-no-files-found: warn
+          retention-days: 14
+
   security:
     name: Dependency vulnerabilities
     runs-on: ubuntu-24.04
