@@ -1365,7 +1365,7 @@ def main():
               "java_major": tuple_config.java_major, "os": "windows" if os.name == "nt" else "linux",
               "protocol_capabilities": dict(tuple_config.protocol_capabilities),
               "fixtures": ["disposable-empty-canonical-state", "eula-explicitly-accepted", "offline-auth-loopback-firewall", "creative-peaceful-world-seed-33", "player-view-yaw-marker"],
-              "not_qualified": ["Microsoft-authenticated-client", "graphical-client", "other-version-flavor-host-tuples", "full-map-addons", "crash-retry-injection"]}
+              "not_qualified": ["Microsoft-authenticated-client", "graphical-client", "other-version-flavor-host-tuples", "full-map-addons"]}
     if not tuple_config.client:
         # No released protocol client (minecraft-data) supports this version.
         report["fixtures"] = [f for f in report["fixtures"] if f != "player-view-yaw-marker"] + ["restored-level-dat-hash"]
