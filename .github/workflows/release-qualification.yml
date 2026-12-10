@@ -1,4 +1,8 @@
-name: Release qualification gate
+name: Stable release
+# Manual only. Refuses unless release/check_qualification.py passes for the
+# exact version (owner-enabled publishing, production trust, and reviewed
+# evidence for every required gate). The private signing key is read only by
+# the package job, from the RELEASE_SIGNING_KEY secret, through standard input.
 on:
   workflow_dispatch:
     inputs:
@@ -8,18 +12,136 @@ on:
         type: string
 permissions:
   contents: read
+concurrency:
+  group: stable-release
+  cancel-in-progress: false
 jobs:
-  qualification:
-    runs-on: ubuntu-latest
+  gate:
+    name: Refuse unqualified stable release
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Refuse unqualified stable release
+        with:
+          persist-credentials: false
+      - name: Check qualification evidence and trust
         env:
           REQUESTED_VERSION: ${{ inputs.version }}
         run: python3 release/check_qualification.py "$REQUESTED_VERSION"
-      - name: Publication requires a separately reviewed signing and publishing workflow
+      - name: Refuse an existing release or tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_VERSION: ${{ inputs.version }}
         run: |
-          echo 'No signing private key, production trust or publishing credential is configured.' >&2
-          exit 1
-# This workflow has no tag trigger, contents write permission, publishing step,
-# signing key generation, shared credentials or claim of native qualification.
+          if gh release view "$REQUESTED_VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $REQUESTED_VERSION already exists." >&2; exit 1
+          fi
+          if git ls-remote --exit-code --tags "https://github.com/$GITHUB_REPOSITORY" "refs/tags/$REQUESTED_VERSION" >/dev/null; then
+            echo "Tag $REQUESTED_VERSION already exists." >&2; exit 1
+          fi
+  native:
+    name: Build release inputs on ${{ matrix.os }}
+    needs: gate
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            goos: linux
+            extension: ''
+          - os: windows-2022
+            goos: windows
+            extension: .exe
+    defaults:
+      run:
+        shell: bash
+    env:
+      CGO_ENABLED: '0'
+      CANDIDATE_VERSION: ${{ inputs.version }}
+      CANDIDATE_OS: ${{ matrix.goos }}
+      BINARY_EXTENSION: ${{ matrix.extension }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          architecture: x64
+          cache: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          architecture: x64
+      - name: Validate version and native host before building
+        run: |
+          python .github/scripts/candidate-receipts.py --version "$CANDIDATE_VERSION" --validate-only
+          test "$RUNNER_ARCH" = X64
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(go env GOHOSTOS)" = "$CANDIDATE_OS"
+          test "$(go env GOARCH)" = amd64
+      - name: Build embedded UI and stamped native binaries
+        run: |
+          npm ci --prefix web
+          npm run build --prefix web
+          mkdir -p release-input
+          for command in minecraft-ui minecraft-ui-update minecraft-ui-bootstrap; do
+            go build -trimpath -ldflags "-s -w -X main.version=$CANDIDATE_VERSION" -o "release-input/$command-$CANDIDATE_OS-amd64$BINARY_EXTENSION" "./cmd/$command"
+          done
+      - name: Execute native version and schema probes and bind receipts
+        run: |
+          python .github/scripts/candidate-receipts.py --version "$CANDIDATE_VERSION" --target "$CANDIDATE_OS" --manager "release-input/minecraft-ui-$CANDIDATE_OS-amd64$BINARY_EXTENSION" --updater "release-input/minecraft-ui-update-$CANDIDATE_OS-amd64$BINARY_EXTENSION" --bootstrap "release-input/minecraft-ui-bootstrap-$CANDIDATE_OS-amd64$BINARY_EXTENSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-input-${{ matrix.goos }}-${{ github.sha }}
+          path: release-input/*
+          if-no-files-found: error
+          retention-days: 30
+  package:
+    name: Sign, verify and publish
+    needs: native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: write
+    env:
+      RELEASE_VERSION: ${{ inputs.version }}
+      KEY_ID: ${{ vars.RELEASE_SIGNING_KEY_ID }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          architecture: x64
+          cache: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-input-*-${{ github.sha }}
+          merge-multiple: true
+          path: release-input
+      - name: Producer and verifier regression tests
+        run: go test -count=1 -timeout=5m ./release/...
+      - name: Produce owner-signed artifacts
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          test -n "$KEY_ID" || { echo 'RELEASE_SIGNING_KEY_ID variable is not set.' >&2; exit 1; }
+          test -n "$RELEASE_SIGNING_KEY" || { echo 'RELEASE_SIGNING_KEY secret is not set.' >&2; exit 1; }
+          schema=$(python3 -c 'import json; print(json.load(open("release-input/minecraft-ui-linux-amd64.version.json"))["schema"])')
+          published=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+          printf '%s' "$RELEASE_SIGNING_KEY" | go run ./release/cmd/package --source . --out release-output --version "$RELEASE_VERSION" --repository "$GITHUB_REPOSITORY" --schema "$schema" --published-at "$published" --linux-manager release-input/minecraft-ui-linux-amd64 --windows-manager release-input/minecraft-ui-windows-amd64.exe --linux-updater release-input/minecraft-ui-update-linux-amd64 --windows-updater release-input/minecraft-ui-update-windows-amd64.exe --key-id "$KEY_ID" --signing-key-file -
+          echo "RELEASE_SCHEMA=$schema" >> "$GITHUB_ENV"
+      - name: Verify against the committed production trust
+        run: |
+          go run ./release/cmd/verify --artifacts release-output --trust-file release/production-trust.json --repository "$GITHUB_REPOSITORY" --version "$RELEASE_VERSION" --schema "$RELEASE_SCHEMA"
+          go run ./release/cmd/outer --repository "$GITHUB_REPOSITORY" --version "$RELEASE_VERSION" --linux-preparer release-input/minecraft-ui-bootstrap-linux-amd64 --windows-preparer release-input/minecraft-ui-bootstrap-windows-amd64.exe --trust-file "$GITHUB_WORKSPACE/release/production-trust.json" --out "$GITHUB_WORKSPACE/outer-output"
+          (cd release-output && sha256sum * > SHA256SUMS) && (cd outer-output && sha256sum * >> ../release-output/SHA256SUMS)
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Minecraft Server UI $RELEASE_VERSION" --notes-file "docs/releases/$RELEASE_VERSION.md" release-output/* outer-output/*

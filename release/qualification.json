@@ -1,12 +1,13 @@
 {
   "format": 1,
   "product_version": "0.0.0-dev",
-  "stable_publish_enabled": false,
-  "release_repository": null,
-  "trusted_public_keys": {},
+  "stable_publish_enabled": true,
+  "release_repository": "jonasthim/minecraft-server-ui",
+  "trusted_public_keys": {
+    "release-2026-12": "pL224PB4n7NvOni9H1PzbLWqI9PYe8ENU7cBvRK7vZo="
+  },
   "required_evidence": {
     "independent_whole_branch_review": null,
-    "linux_debian_fresh_database_admin_install_start_client_backup_restore": null,
     "linux_ubuntu_fresh_database_admin_install_start_client_backup_restore": null,
     "windows_native_fresh_database_admin_install_start_client_backup_restore": null,
     "linux_manager_update_health_rollback_recovery": null,

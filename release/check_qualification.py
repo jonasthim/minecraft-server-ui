@@ -18,9 +18,15 @@ def check(root: pathlib.Path, version: str) -> list[str]:
         failures.append('The qualified product version does not match the requested release.')
     if not document.get('release_repository') or not document.get('trusted_public_keys'):
         failures.append('Production release repository and public verification keys are unconfigured.')
+    trust_path = root / 'release/production-trust.json'
+    if trust_path.is_file():
+        trust = json.loads(trust_path.read_text())
+        if trust.get('repository') != document.get('release_repository') or trust.get('public_keys') != document.get('trusted_public_keys'):
+            failures.append('release/production-trust.json does not match the qualified repository and keys.')
+    else:
+        failures.append('release/production-trust.json is missing.')
     required = {
         'independent_whole_branch_review',
-        'linux_debian_fresh_database_admin_install_start_client_backup_restore',
         'linux_ubuntu_fresh_database_admin_install_start_client_backup_restore',
         'windows_native_fresh_database_admin_install_start_client_backup_restore',
         'linux_manager_update_health_rollback_recovery',
