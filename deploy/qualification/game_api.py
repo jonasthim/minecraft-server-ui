@@ -351,12 +351,12 @@ class API:
                          urllib.request.HTTPCookieProcessor(self.jar))
         self.csrf = None
 
-    def open(self, path, payload=None, expected=200, timeout=30):
+    def open(self, path, payload=None, expected=200, timeout=30, method=None):
         require(path.startswith("/api/v1/") and not any(c in path for c in "\r\n\\"), "api_path_invalid")
         headers = {"Content-Type": "application/json", "Origin": BASE}
         if self.csrf:
             headers["X-CSRF-Token"] = self.csrf
-        request = urllib.request.Request(BASE + path, headers=headers,
+        request = urllib.request.Request(BASE + path, headers=headers, method=method,
                        data=None if payload is None else json.dumps(payload).encode())
         try:
             response = self.client.open(request, timeout=timeout)
@@ -378,8 +378,8 @@ class API:
             raise Failure("api_http_status", http_status=status, api_code=code, api_operation=api_operation(path, payload))
         return response
 
-    def request(self, path, payload=None, expected=200, timeout=30):
-        with self.open(path, payload, expected, timeout) as response:
+    def request(self, path, payload=None, expected=200, timeout=30, method=None):
+        with self.open(path, payload, expected, timeout, method) as response:
             require(response.headers.get_content_type() == "application/json", "api_not_json")
             raw = response.read((2 << 20) + 1)
             require(len(raw) <= 2 << 20, "api_body_bound")
@@ -1036,6 +1036,66 @@ THREAD_STATE = re.compile(r"^\s+java\.lang\.Thread\.State: [A-Z_]{1,32}(?: \(.{1
 THREAD_FRAME = re.compile(r"^\s+(?:at [\w$.<>/@-]{1,200}\([\w$.:@/ -]{0,160}\)|- (?:waiting|parking|locked) .{1,160})$")
 
 
+def run_as_system(scratch, command):
+    """Run one fixed cmd line as LocalSystem through a one-shot scheduled task
+    (the service-owned JVM is not accessible to the runner account)."""
+    script = Path(scratch) / "system.cmd"
+    script.write_text(command + "\r\n")
+    name = "GameAcceptanceSystem"
+    ps = ("$a = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c \"%s\"';"
+          "Register-ScheduledTask -TaskName %s -Action $a -User 'NT AUTHORITY\\SYSTEM' -RunLevel Highest -Force | Out-Null;"
+          "Start-ScheduledTask -TaskName %s; Start-Sleep -Milliseconds 500;"
+          "for ($i = 0; $i -lt 60 -and (Get-ScheduledTask -TaskName %s).State -ne 'Ready'; $i++) { Start-Sleep -Milliseconds 500 };"
+          "Unregister-ScheduledTask -TaskName %s -Confirm:$false") % (script, name, name, name, name)
+    subprocess.run(["pwsh", "-NoProfile", "-Command", ps], capture_output=True, timeout=60)
+
+
+def crash_game(identity):
+    """Simulate a JVM crash: terminate exactly the recorded game process."""
+    pid = identity["pid"]
+    require(native_identity()["start_identity"] == identity["start_identity"], "crash_target_changed")
+    if os.name == "nt":
+        with tempfile.TemporaryDirectory(prefix="minecraft-game-crash-") as scratch:
+            run_as_system(scratch, "@taskkill /F /PID %d" % pid)
+    else:
+        import signal
+        os.kill(pid, signal.SIGKILL)
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        try:
+            if native_identity()["start_identity"] != identity["start_identity"]:
+                return
+        except (Failure, OSError):
+            return
+        time.sleep(0.5)
+    raise Failure("crash_injection_ineffective")
+
+
+def await_recovery(api, identity, minimum, limit):
+    """Wait for the manager to relaunch after a crash; return the delay."""
+    crashed = time.monotonic()
+    while time.monotonic() < crashed + limit:
+        try:
+            current = native_identity()
+        except (Failure, OSError, KeyError, ValueError):
+            current = None
+        if current and current["start_identity"] != identity["start_identity"]:
+            delay = time.monotonic() - crashed
+            require(delay >= minimum - 2, "crash_retry_too_early")
+            wait_game(api)
+            return round(delay, 1)
+        time.sleep(1)
+    raise Failure("crash_retry_absent", recovery=recovery_summary(api))
+
+
+def recovery_summary(api):
+    value = api.request(PREFIX + "/recovery")
+    states = [a.get("state") for a in value.get("attempts", []) if isinstance(a, dict)]
+    return {"enabled": value.get("enabled") is True,
+            "attempt_states": [s if isinstance(s, str) and re.fullmatch(r"[a-z_]{1,32}", s) else "unclassified" for s in states][:8],
+            "suspended": "Three restart attempts" in str(value.get("reason", ""))}
+
+
 def windows_thread_dump(pid, java_major):
     """Failure-only diagnostic: dump the stalled JVM's threads as SYSTEM.
 
@@ -1048,15 +1108,7 @@ def windows_thread_dump(pid, java_major):
         return
     with tempfile.TemporaryDirectory(prefix="minecraft-game-threads-") as scratch:
         out = Path(scratch) / "threads.txt"
-        script = Path(scratch) / "dump.cmd"
-        script.write_text('@"%s" %d Thread.print -l > "%s" 2>&1\r\n' % (Path(home) / "bin" / "jcmd.exe", pid, out))
-        name = "GameAcceptanceThreadDump"
-        ps = ("$a = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c \"%s\"';"
-              "Register-ScheduledTask -TaskName %s -Action $a -User 'NT AUTHORITY\\SYSTEM' -RunLevel Highest -Force | Out-Null;"
-              "Start-ScheduledTask -TaskName %s;"
-              "for ($i = 0; $i -lt 60 -and (Get-ScheduledTask -TaskName %s).State -ne 'Ready'; $i++) { Start-Sleep -Milliseconds 500 };"
-              "Unregister-ScheduledTask -TaskName %s -Confirm:$false") % (script, name, name, name, name)
-        subprocess.run(["pwsh", "-NoProfile", "-Command", ps], capture_output=True, timeout=60)
+        run_as_system(scratch, '@"%s" %d Thread.print -l > "%s" 2>&1' % (Path(home) / "bin" / "jcmd.exe", pid, out))
         try:
             lines = out.read_text(errors="replace").splitlines()
         except OSError:
@@ -1248,6 +1300,10 @@ def execute(output, report, tuple_config):
         connect("observe", YAW_A)
         disconnect()
         report["manager_restart"] = {"linux_identity_preserved": os.name != "nt", "windows_autostart_new_identity": os.name == "nt", "restored_marker_preserved": tuple_config.client}
+        # Crash recovery is enabled first, so the deliberate stop below also
+        # proves an opted-in instance never restarts after an operator stop.
+        api.request(PREFIX + "/recovery", {"enabled": True}, method="PUT")
+        require(recovery_summary(api)["enabled"], "crash_recovery_not_enabled")
         phase("deliberate_stop_no_restart")
         watch = stall_watch(after, tuple_config.java_major)
         try:
@@ -1261,6 +1317,25 @@ def execute(output, report, tuple_config):
             require(api.request(PREFIX + "/lifecycle")["process_running"] is False, "deliberate_stop_restarted")
             time.sleep(2)
         report["deliberate_stop_no_restart_seconds"] = 65
+        report["deliberate_stop_with_crash_recovery_enabled"] = True
+        phase("crash_recovery_bounded")
+        api.lifecycle("start")
+        wait_game(api)
+        delays = []
+        for minimum in (10, 30, 60):
+            crashed = native_identity()
+            crash_game(crashed)
+            delays.append(await_recovery(api, crashed, minimum, minimum + 150))
+        crashed = native_identity()
+        crash_game(crashed)
+        # A fourth retry would be due 60 s after this crash; observe beyond it.
+        until = time.monotonic() + 90
+        while time.monotonic() < until:
+            require(api.request(PREFIX + "/lifecycle")["process_running"] is False, "crash_retry_not_bounded")
+            time.sleep(2)
+        summary = recovery_summary(api)
+        require(summary["suspended"] and summary["attempt_states"].count("admitted") >= 3, "crash_recovery_not_suspended")
+        report["crash_recovery"] = {"retry_delays_seconds": delays, "suspended_after_three": True, **summary}
         report["passed"] = True
         phase("complete")
     finally:
