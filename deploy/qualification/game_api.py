@@ -129,6 +129,17 @@ def require(condition, code):
         raise Failure(code)
 
 
+def parse_time(value):
+    """RFC 3339 from Go (up to 9 fractional digits, Z) on Python 3.10+, whose
+    fromisoformat accepts neither before 3.11."""
+    match = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)", value) if isinstance(value, str) else None
+    if match is None:
+        raise ValueError("timestamp malformed")
+    fraction = (match.group(2) or "").ljust(6, "0")[:6]
+    zone = "+00:00" if match.group(3) == "Z" else match.group(3)
+    return datetime.datetime.fromisoformat(match.group(1) + "." + fraction + zone)
+
+
 def hosted():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and
             os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted", "hosted_only")
@@ -248,7 +259,7 @@ def _valid_process_identity(value):
     if not isinstance(started, str):
         return False
     try:
-        parsed = datetime.datetime.fromisoformat(started.replace("Z", "+00:00"))
+        parsed = parse_time(started)
     except ValueError:
         return False
     return parsed.year > 1 or parsed.month > 1 or parsed.day > 1 or parsed.hour > 0 or parsed.minute > 0 or parsed.second > 0 or parsed.microsecond > 0
@@ -258,7 +269,7 @@ def _timestamp_present(value):
     if not isinstance(value, str):
         raise ValueError("timestamp missing or malformed")
     try:
-        parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = parse_time(value)
     except ValueError as error:
         raise ValueError("timestamp malformed") from error
     return parsed.year > 1 or parsed.month > 1 or parsed.day > 1 or parsed.hour > 0 or parsed.minute > 0 or parsed.second > 0 or parsed.microsecond > 0
@@ -988,7 +999,7 @@ def runtime_evidence(detail, tuple_config):
             runtime["artifact"]["checksum"] == {"algorithm": "sha256", "value": checksum} and
             runtime["artifact"]["source_url"].startswith(f"https://github.com/adoptium/temurin{major}-binaries/releases/download/"), "managed_runtime_provenance")
     require(isinstance(runtime["version"], str) and re.fullmatch(r"[0-9][A-Za-z0-9.+_-]{0,99}", runtime["version"]), "managed_runtime_version")
-    datetime.datetime.fromisoformat(manifest["verified_at"].replace("Z", "+00:00"))
+    parse_time(manifest["verified_at"])
     return {"vendor": runtime["vendor"], "major": major, "version": runtime["version"], "archive_sha256": checksum,
             "source": "official-adoptium-metadata-and-publisher-download", "verified_at": manifest["verified_at"]}
 
@@ -998,8 +1009,8 @@ def lease_evidence(job_id, off, on):
     with sqlite3.connect(uri, uri=True, timeout=5) as connection:
         records = connection.execute("SELECT state,expires_at,updated_at FROM backup_leases WHERE instance_id=? AND job_id=?", (INSTANCE, job_id)).fetchall()
     require(len(records) == 1 and records[0][0] == "released", "backup_lease_not_released")
-    expiry = datetime.datetime.fromisoformat(records[0][1].replace("Z", "+00:00"))
-    released = datetime.datetime.fromisoformat(records[0][2].replace("Z", "+00:00"))
+    expiry = parse_time(records[0][1])
+    released = parse_time(records[0][2])
     require(released < expiry and off and on, "backup_save_ack_missing")
     return {"journal_state": "released", "released_before_deadline": True,
             "save_off_console_ack": True, "save_on_console_ack": True,
