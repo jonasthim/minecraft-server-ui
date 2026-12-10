@@ -1,0 +1,324 @@
+# Installer lifecycle qualification: Install, Check, Upgrade, failed Upgrade
+# rollback, Recover and Uninstall through deploy/windows/install.ps1 on a real
+# SCM. Run only on a fresh disposable hosted Windows VM as Administrator.
+param(
+ [Parameter(Mandatory=$true)][string]$BinaryV1,
+ [Parameter(Mandatory=$true)][string]$BinaryV2,
+ [Parameter(Mandatory=$true)][string]$BrokenBinary,
+ [Parameter(Mandatory=$true)][string]$UpdaterBinary,
+ [Parameter(Mandatory=$true)][string]$OutputDirectory
+)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable hosted runner required.' }
+$administrator = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $administrator.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Administrator required.' }
+foreach ($name in @('BinaryV1','BinaryV2','BrokenBinary','UpdaterBinary')) { Set-Variable -Name $name -Value (Resolve-Path -LiteralPath (Get-Variable -Name $name -ValueOnly)).Path }
+$OutputDirectory = (Resolve-Path -LiteralPath $OutputDirectory).Path
+$installer = (Resolve-Path (Join-Path $PSScriptRoot '..\windows\install.ps1')).Path
+$target = 'C:\Program Files\MinecraftUI'
+$exe = Join-Path $target 'minecraft-ui.exe'
+$data = 'C:\ProgramData\MinecraftUI'
+$updaterState = 'C:\ProgramData\MinecraftUIUpdate'
+$services = @('MinecraftUI','MinecraftUIUpdateProbe','MinecraftUIUpdater')
+if ((Get-Service $services -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $target) -or (Test-Path -LiteralPath $data)) { throw 'Refusing existing installation.' }
+
+# Pure shipping helpers, extracted through the parser (never dot-sourced).
+$tokens = $null; $parseErrors = $null
+$tree = [Management.Automation.Language.Parser]::ParseFile($installer,[ref]$tokens,[ref]$parseErrors)
+if ($parseErrors.Count -ne 0) { throw 'Shipping installer has PowerShell parse errors.' }
+foreach ($helper in @('Resolve-HealthUrl','Test-PeExecutable')) {
+ $found = @($tree.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $helper },$false))
+ if ($found.Count -ne 1) { throw "Expected one shipping $helper function." }
+ . ([scriptblock]::Create($found[0].Extent.Text))
+}
+
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+public static class InstallerLogonRight {
+ [StructLayout(LayoutKind.Sequential)] struct Attributes {
+  public uint Length; public IntPtr RootDirectory; public IntPtr ObjectName;
+  public uint Flags; public IntPtr SecurityDescriptor; public IntPtr SecurityQualityOfService;
+ }
+ [StructLayout(LayoutKind.Sequential)] struct UnicodeString {
+  public ushort Length; public ushort MaximumLength; public IntPtr Buffer;
+ }
+ [DllImport("advapi32.dll")] static extern uint LsaOpenPolicy(IntPtr name, ref Attributes attributes, uint access, out IntPtr policy);
+ [DllImport("advapi32.dll")] static extern uint LsaAddAccountRights(IntPtr policy, IntPtr sid, UnicodeString[] rights, uint count);
+ [DllImport("advapi32.dll")] static extern uint LsaRemoveAccountRights(IntPtr policy, IntPtr sid, [MarshalAs(UnmanagedType.U1)] bool all, UnicodeString[] rights, uint count);
+ [DllImport("advapi32.dll")] static extern uint LsaClose(IntPtr policy);
+ [DllImport("advapi32.dll")] static extern uint LsaNtStatusToWinError(uint status);
+ static void Check(uint status) { if (status != 0) throw new Win32Exception((int)LsaNtStatusToWinError(status)); }
+ public static void Set(string sidText, bool add) {
+  IntPtr policy = IntPtr.Zero, sidMemory = IntPtr.Zero, rightMemory = IntPtr.Zero;
+  try {
+   var attrs = new Attributes(); attrs.Length = (uint)Marshal.SizeOf(typeof(Attributes));
+   Check(LsaOpenPolicy(IntPtr.Zero, ref attrs, 0x00000810, out policy));
+   var sid = new SecurityIdentifier(sidText); var bytes = new byte[sid.BinaryLength]; sid.GetBinaryForm(bytes, 0);
+   sidMemory = Marshal.AllocHGlobal(bytes.Length); Marshal.Copy(bytes, 0, sidMemory, bytes.Length);
+   string right = "SeServiceLogonRight"; rightMemory = Marshal.StringToHGlobalUni(right);
+   var value = new UnicodeString { Length = (ushort)(right.Length * 2), MaximumLength = (ushort)((right.Length + 1) * 2), Buffer = rightMemory };
+   if (add) Check(LsaAddAccountRights(policy, sidMemory, new [] {value}, 1));
+   else Check(LsaRemoveAccountRights(policy, sidMemory, false, new [] {value}, 1));
+  } finally {
+   if (rightMemory != IntPtr.Zero) Marshal.FreeHGlobal(rightMemory);
+   if (sidMemory != IntPtr.Zero) Marshal.FreeHGlobal(sidMemory);
+   if (policy != IntPtr.Zero) LsaClose(policy);
+  }
+ }
+}
+'@
+
+$script:steps = [Collections.Generic.List[object]]::new()
+$script:assertionFailure = $null
+function Assert-True([bool]$Condition, [string]$Message) {
+ if (-not $Condition) { $script:assertionFailure = $Message; throw $Message }
+}
+function Add-Step([string]$Name, [string]$Result) {
+ $script:steps.Add([ordered]@{step=$Name;result=$Result})
+ Write-Output ("STEP $Name : $Result")
+}
+# Runs a credential-free verb in a child Windows PowerShell 5.1 or pwsh 7
+# process and records its (non-secret) output. Returns the exit code.
+function Invoke-Verb([string]$Label, [string]$Shell, [string[]]$Arguments) {
+ $log = Join-Path $OutputDirectory ($Label + '.txt')
+ $exePath = if ($Shell -eq 'powershell') { 'powershell.exe' } else { 'pwsh.exe' }
+ & $exePath -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $installer @Arguments *>&1 | Tee-Object -FilePath $log | Out-Host
+ $code = $LASTEXITCODE
+ Add-Content -LiteralPath $log -Value ("exit=$code shell=$Shell")
+ return $code
+}
+# Credential-bearing verbs run in-process; the PSCredential never leaves memory.
+function Invoke-CredentialVerb([string]$Label, [hashtable]$Parameters) {
+ $log = Join-Path $OutputDirectory ($Label + '.txt')
+ $global:LASTEXITCODE = 0
+ try {
+  & $installer @Parameters *>&1 | ForEach-Object { [string]$_ } | Tee-Object -FilePath $log | Out-Host
+  $code = $LASTEXITCODE
+ } catch {
+  Add-Content -LiteralPath $log -Value ('threw ' + $_.Exception.GetType().Name + ': ' + $_.Exception.Message)
+  $code = 99
+ }
+ Add-Content -LiteralPath $log -Value ("exit=$code shell=pwsh-inprocess")
+ return $code
+}
+function Test-Healthy {
+ try { return ((Invoke-RestMethod -Uri 'http://127.0.0.1:8080/healthz' -TimeoutSec 3).status -eq 'ok') } catch { return $false }
+}
+function Wait-Healthy([int]$Seconds = 90) {
+ $clock = [Diagnostics.Stopwatch]::StartNew()
+ while ($clock.Elapsed.TotalSeconds -lt $Seconds) { if (Test-Healthy) { return $true }; Start-Sleep -Seconds 2 }
+ return $false
+}
+function Get-ExeVersion([string]$Path) {
+ $text = & $Path version
+ if ($LASTEXITCODE -ne 0) { return $null }
+ return ([string]$text).Trim()
+}
+# The service log records the version of each native service start.
+function Get-LoggedServiceVersion {
+ $log = Join-Path $data 'logs\manager.log'
+ $stream = [IO.File]::Open($log,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]'ReadWrite,Delete')
+ try { $text = (New-Object IO.StreamReader($stream)).ReadToEnd() } finally { $stream.Dispose() }
+ $last = $null
+ foreach ($line in ($text -split "`n")) {
+  if ($line -notmatch 'native service starting') { continue }
+  try { $record = $line | ConvertFrom-Json; if ($record.msg -eq 'native service starting') { $last = [string]$record.version } } catch {}
+ }
+ return $last
+}
+function Get-ManagerPid {
+ $service = Get-CimInstance Win32_Service -Filter "Name='MinecraftUI'"
+ if ($service) { return [int]$service.ProcessId } else { return 0 }
+}
+function Test-ServiceAbsent([string]$Name) {
+ & sc.exe query $Name | Out-Null
+ return ($LASTEXITCODE -eq 1060)
+}
+function Wait-ServiceStopped([string]$Name) {
+ $service = Get-Service -Name $Name -ErrorAction SilentlyContinue
+ if (-not $service) { return }
+ try {
+  if ($service.Status -ne 'Stopped') { Stop-Service -Name $Name -Force -NoWait; $service.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(180)) }
+ } finally { $service.Dispose() }
+}
+
+$account = 'mcu' + [Guid]::NewGuid().ToString('N').Substring(0,12)
+$sid = $null
+$accountCreated = $false
+$rightGranted = $false
+$failed = $false
+$stage = 'pure helpers'
+try {
+ Assert-True ((Resolve-HealthUrl '127.0.0.1:8080') -ceq 'http://127.0.0.1:8080/healthz') 'Loopback address mapping differs.'
+ Assert-True ((Resolve-HealthUrl '0.0.0.0:9000') -ceq 'http://127.0.0.1:9000/healthz') 'Wildcard IPv4 address mapping differs.'
+ Assert-True ((Resolve-HealthUrl ':8080') -ceq 'http://127.0.0.1:8080/healthz') 'Empty host mapping differs.'
+ Assert-True ((Resolve-HealthUrl '[::]:8080') -ceq 'http://[::1]:8080/healthz') 'Wildcard IPv6 mapping differs.'
+ foreach ($bad in @('', '127.0.0.1', '127.0.0.1:0', '127.0.0.1:70000', 'host:80/path', 'a b:80', 'http://x:80', "127.0.0.1:8080`n")) {
+  Assert-True ($null -eq (Resolve-HealthUrl $bad)) ('Invalid address accepted: ' + ($bad -replace '[^ -~]','?'))
+ }
+ Assert-True (Test-PeExecutable $BinaryV1) 'Manager build is not detected as x64 PE.'
+ $notPe = Join-Path $env:RUNNER_TEMP 'not-a-manager.exe'
+ Set-Content -LiteralPath $notPe -Value ('MZ' + ('x' * 1024)) -Encoding ASCII
+ Assert-True (-not (Test-PeExecutable $notPe)) 'Text file with MZ prefix accepted as PE.'
+ Assert-True (-not (Test-PeExecutable (Join-Path $env:RUNNER_TEMP 'missing.exe'))) 'Missing file accepted as PE.'
+ Add-Step 'pure helpers' 'pass'
+
+ $stage = 'inputs'
+ $v1 = Get-ExeVersion $BinaryV1; $v2 = Get-ExeVersion $BinaryV2; $vb = Get-ExeVersion $BrokenBinary
+ Assert-True ($v1 -ceq 'minecraft-ui v0.0.1' -and $v2 -ceq 'minecraft-ui v0.0.2' -and $vb -ceq 'minecraft-ui v0.0.3-broken') 'Input versions differ.'
+ $hash = @{}
+ foreach ($name in @('BinaryV1','BinaryV2','BrokenBinary','UpdaterBinary')) { $hash[$name] = (Get-FileHash -Algorithm SHA256 -LiteralPath (Get-Variable -Name $name -ValueOnly)).Hash }
+ $hash | ConvertTo-Json | Set-Content (Join-Path $OutputDirectory 'input-sha256.json')
+
+ $stage = 'account'
+ $randomBytes = [byte[]]::new(36)
+ [Security.Cryptography.RandomNumberGenerator]::Fill($randomBytes)
+ $secret = ConvertTo-SecureString ('aA1!' + [Convert]::ToBase64String($randomBytes)) -AsPlainText -Force
+ [Array]::Clear($randomBytes,0,$randomBytes.Length)
+ New-LocalUser -Name $account -Password $secret -AccountNeverExpires -PasswordNeverExpires -UserMayNotChangePassword | Out-Null
+ $accountCreated = $true
+ $sid = (Get-LocalUser -Name $account).SID.Value
+ $credential = [Management.Automation.PSCredential]::new($env:COMPUTERNAME + '\' + $account,$secret)
+ [InstallerLogonRight]::Set($sid,$true)
+ $rightGranted = $true
+
+ $stage = 'install v1'
+ Assert-True ((Invoke-CredentialVerb '01-install' @{Binary=$BinaryV1;Credential=$credential}) -eq 0) 'Install failed.'
+ Assert-True ((Get-Service MinecraftUI).Status -eq 'Stopped') 'Install started the service.'
+ Assert-True ((Invoke-CredentialVerb '01b-install-again' @{Binary=$BinaryV1;Credential=$credential}) -ne 0) 'Second Install over an existing service was not refused.'
+ Start-Service MinecraftUI
+ Assert-True (Wait-Healthy) 'v1 did not become healthy.'
+ Assert-True ((Get-LoggedServiceVersion) -ceq 'v0.0.1') 'Service log does not report v0.0.1.'
+ Add-Step 'install v1 + start' 'pass'
+
+ $stage = 'check healthy'
+ Assert-True ((Invoke-Verb '02-check' 'powershell' @('-Action','Check')) -eq 0) 'Check failed on a healthy install (Windows PowerShell 5.1).'
+ Assert-True ((Invoke-Verb '02b-check-pwsh' 'pwsh' @('-Action','Check')) -eq 0) 'Check failed on a healthy install (pwsh).'
+ Add-Step 'check (5.1 and 7)' 'pass'
+
+ $stage = 'upgrade preflight refusal'
+ $pidBefore = Get-ManagerPid
+ Assert-True ((Invoke-Verb '03-upgrade-not-pe' 'powershell' @('-Action','Upgrade','-Binary',$notPe)) -ne 0) 'Upgrade accepted a non-PE binary.'
+ Assert-True ((Get-ManagerPid) -eq $pidBefore -and (Test-Healthy)) 'Refused upgrade disturbed the running manager.'
+ Assert-True ((Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash -eq $hash.BinaryV1) 'Refused upgrade changed the executable.'
+ Add-Step 'upgrade refuses non-PE before stopping' 'pass'
+
+ $stage = 'upgrade v2'
+ Assert-True ((Invoke-Verb '04-upgrade-v2' 'powershell' @('-Action','Upgrade','-Binary',$BinaryV2)) -eq 0) 'Upgrade to v2 failed.'
+ Assert-True (Test-Healthy) 'v2 not healthy after upgrade.'
+ Assert-True ((Get-ExeVersion $exe) -ceq 'minecraft-ui v0.0.2') 'Installed executable is not v2.'
+ Assert-True ((Get-LoggedServiceVersion) -ceq 'v0.0.2') 'Running service did not log v0.0.2.'
+ Assert-True ((Get-FileHash -Algorithm SHA256 -LiteralPath ($exe + '.install-previous')).Hash -eq $hash.BinaryV1) 'Rollback copy is not v1.'
+ Assert-True (Test-Path -LiteralPath (Join-Path $data 'manager.db')) 'Data directory lost manager.db.'
+ Assert-True ((Invoke-Verb '04b-check-after-upgrade' 'pwsh' @('-Action','Check')) -eq 0) 'Check failed after upgrade (ACLs/ownership not preserved).'
+ Add-Step 'upgrade v1 -> v2' 'pass'
+
+ $stage = 'failed upgrade rollback'
+ $code = Invoke-Verb '05-upgrade-broken' 'pwsh' @('-Action','Upgrade','-Binary',$BrokenBinary)
+ Assert-True ($code -eq 1) ('Broken upgrade exit code was ' + $code + ', expected 1 (rolled back).')
+ Assert-True ((Get-Content -LiteralPath (Join-Path $OutputDirectory '05-upgrade-broken.txt') -Raw) -match 'Rolled back') 'Rollback was not reported.'
+ Assert-True (Test-Healthy) 'Manager not healthy after rollback.'
+ Assert-True ((Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash -eq $hash.BinaryV2) 'Executable is not v2 after rollback.'
+ Assert-True ((Get-LoggedServiceVersion) -ceq 'v0.0.2') 'Running service after rollback did not log v0.0.2.'
+ Assert-True (-not (Test-Path -LiteralPath ($exe + '.install-next'))) 'Staging file left behind.'
+ Assert-True ((Invoke-Verb '05b-check-after-rollback' 'pwsh' @('-Action','Check')) -eq 0) 'Check failed after rollback.'
+ Add-Step 'failed upgrade rolls back to v2' 'pass'
+
+ $stage = 'recover missing executable'
+ Wait-ServiceStopped MinecraftUI
+ Remove-Item -LiteralPath $exe -Force
+ Assert-True ((Invoke-Verb '06-check-broken' 'pwsh' @('-Action','Check')) -ne 0) 'Check passed with a missing executable.'
+ Assert-True ((Invoke-Verb '06b-recover-exe' 'powershell' @('-Action','Recover')) -eq 0) 'Recover of missing executable failed.'
+ Assert-True (Test-Healthy) 'Not healthy after executable recovery.'
+ Assert-True ((Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash -eq $hash.BinaryV2) 'Recovered executable is not v2.'
+ Add-Step 'recover deleted minecraft-ui.exe' 'pass'
+
+ $stage = 'recover missing service'
+ Wait-ServiceStopped MinecraftUI
+ & sc.exe delete MinecraftUI | Out-Null
+ for ($i = 0; $i -lt 15 -and -not (Test-ServiceAbsent MinecraftUI); $i++) { Start-Sleep -Seconds 2 }
+ Assert-True (Test-ServiceAbsent MinecraftUI) 'Fixture could not delete the service.'
+ Assert-True ((Invoke-Verb '07-recover-no-credential' 'pwsh' @('-Action','Recover')) -ne 0) 'Recover recreated a service without a credential.'
+ Assert-True ((Invoke-CredentialVerb '07b-recover-service' @{Action='Recover';Credential=$credential}) -eq 0) 'Recover of missing service failed.'
+ Assert-True (Test-Healthy) 'Not healthy after service recovery.'
+ $service = Get-CimInstance Win32_Service -Filter "Name='MinecraftUI'"
+ $process = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $service.ProcessId)
+ $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid
+ Assert-True ($owner.ReturnValue -eq 0 -and $owner.Sid -eq $sid) 'Recovered service runs under a different account.'
+ Assert-True ((Invoke-Verb '07c-recover-idempotent' 'pwsh' @('-Action','Recover')) -eq 0) 'Recover on a healthy install failed.'
+ Assert-True ((Get-Content -LiteralPath (Join-Path $OutputDirectory '07c-recover-idempotent.txt') -Raw) -match 'Nothing to recover') 'Idempotent Recover did not report a no-op.'
+ Add-Step 'recover deleted service (+ idempotent rerun)' 'pass'
+
+ $stage = 'uninstall keep data'
+ Assert-True ((Invoke-Verb '08-uninstall-removedata-unconfirmed' 'pwsh' @('-Action','Uninstall','-RemoveData')) -ne 0) 'RemoveData without confirmation was accepted.'
+ Assert-True ((Get-Service MinecraftUI).Status -eq 'Running') 'Refused RemoveData changed the installation.'
+ Assert-True ((Invoke-Verb '08b-uninstall' 'powershell' @('-Action','Uninstall')) -eq 0) 'Uninstall failed.'
+ foreach ($name in $services) { Assert-True (Test-ServiceAbsent $name) "Service $name remains after Uninstall." }
+ Assert-True (-not (Test-Path -LiteralPath $target)) 'Program Files directory remains.'
+ Assert-True (Test-Path -LiteralPath (Join-Path $data 'manager.db')) 'Uninstall removed retained data.'
+ Assert-True ((Get-Content -LiteralPath (Join-Path $OutputDirectory '08b-uninstall.txt') -Raw) -match 'Kept') 'Uninstall did not report kept data.'
+ Assert-True ((Invoke-Verb '08c-uninstall-again' 'pwsh' @('-Action','Uninstall')) -eq 0) 'Repeated Uninstall was not idempotent.'
+ Add-Step 'uninstall keeps data (+ idempotent rerun)' 'pass'
+
+ $stage = 'reinstall onto kept data'
+ Assert-True ((Invoke-CredentialVerb '09-reinstall' @{Binary=$BinaryV2;Credential=$credential}) -eq 0) 'Reinstall onto kept data failed.'
+ Start-Service MinecraftUI
+ Assert-True (Wait-Healthy) 'Reinstalled manager is not healthy on kept data.'
+ Assert-True ((Invoke-Verb '09b-check' 'pwsh' @('-Action','Check')) -eq 0) 'Check failed after reinstall.'
+ Assert-True ((Invoke-Verb '09c-uninstall-removedata' 'pwsh' @('-Action','Uninstall','-RemoveData','-ConfirmRemoveData')) -eq 0) 'Uninstall -RemoveData failed.'
+ foreach ($name in $services) { Assert-True (Test-ServiceAbsent $name) "Service $name remains after Uninstall -RemoveData." }
+ Assert-True (-not (Test-Path -LiteralPath $target) -and -not (Test-Path -LiteralPath $data)) 'Files remain after Uninstall -RemoveData.'
+ Add-Step 'reinstall on kept data, then uninstall -RemoveData' 'pass'
+
+ $stage = 'updater services lifecycle'
+ Assert-True ((Invoke-CredentialVerb '10-install-updater' @{Binary=$BinaryV1;Credential=$credential;UpdaterBinary=$UpdaterBinary}) -eq 0) 'Install with updater failed.'
+ foreach ($name in $services) { Assert-True (-not (Test-ServiceAbsent $name)) "Service $name was not installed." }
+ # Services are deliberately left stopped: Check must report that as a failure.
+ Assert-True ((Invoke-Verb '10b-check-stopped' 'pwsh' @('-Action','Check')) -eq 1) 'Check did not fail for a stopped service.'
+ $checkText = Get-Content -LiteralPath (Join-Path $OutputDirectory '10b-check-stopped.txt') -Raw
+ Assert-True ($checkText -match 'PASS updater service runs as LocalSystem' -and $checkText -match 'PASS probe service runs as the manager account') 'Check did not verify updater/probe identities.'
+ Assert-True ((Invoke-Verb '10c-uninstall-removedata' 'powershell' @('-Action','Uninstall','-RemoveData','-ConfirmRemoveData')) -eq 0) 'Uninstall of updater installation failed.'
+ foreach ($name in $services) { Assert-True (Test-ServiceAbsent $name) "Service $name remains after updater Uninstall." }
+ foreach ($path in @($target,$data,$updaterState)) { Assert-True (-not (Test-Path -LiteralPath $path)) "$path remains after updater Uninstall -RemoveData." }
+ Add-Step 'install with updater, check, uninstall -RemoveData' 'pass'
+ Write-Output 'PASS Windows installer lifecycle'
+} catch {
+ $failed = $true
+ Write-Output ('FAIL installer lifecycle at ' + $stage + ' (' + $_.Exception.GetType().Name + ')')
+ if ($script:assertionFailure) { Write-Output ('Assertion: ' + $script:assertionFailure) } else { Write-Output ('Error: ' + $_.Exception.Message) }
+ Add-Step $stage 'fail'
+} finally {
+ try {
+  if (Test-Path -LiteralPath (Join-Path $data 'logs\manager.log')) {
+   # Bounded tail of the scrubbed structured service log for diagnosis.
+   Get-Content -LiteralPath (Join-Path $data 'logs\manager.log') -Tail 60 | Set-Content (Join-Path $OutputDirectory 'manager-log-tail.txt')
+  }
+  foreach ($name in $services) {
+   $service = Get-Service -Name $name -ErrorAction SilentlyContinue
+   if ($service) {
+    if ($service.Status -ne 'Stopped') { Stop-Service -Name $name -Force -NoWait; $service.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(180)) }
+    $service.Dispose()
+    & sc.exe delete $name | Out-Null
+   }
+  }
+  foreach ($path in @($target,$data,$updaterState)) { if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force } }
+ } catch { $failed = $true; Write-Output 'FAIL installed service/file cleanup' }
+ try {
+  if ($rightGranted) { [InstallerLogonRight]::Set($sid,$false) }
+  if ($accountCreated) { Remove-LocalUser -Name $account }
+ } catch { $failed = $true; Write-Output 'FAIL ephemeral account/right cleanup' }
+ $os = Get-CimInstance Win32_OperatingSystem
+ [ordered]@{
+  scope = 'deploy/windows/install.ps1 lifecycle verbs on a hosted runner; no game, updater activation or physical-host evidence'
+  failed = $failed
+  last_stage = $stage
+  os_caption = $os.Caption
+  os_build = $os.BuildNumber
+  steps = $script:steps.ToArray()
+ } | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $OutputDirectory 'summary.json')
+}
+if ($failed) { exit 1 }

@@ -24,6 +24,72 @@ Go 0600 modes do not establish Windows ACLs. Administrator memberships and servi
 logon rights must be checked on the host before starting. Bind the HTTP listener
 to loopback or configure the approved authenticated origin/reverse proxy.
 
+## Installer lifecycle verbs
+
+`install.ps1` takes `-Action Install|Upgrade|Check|Uninstall|Recover`; the
+default `Install` keeps the original parameters and behaviour. Run every verb
+from an elevated session. No verb reads, rewrites or rewinds data directory
+contents except `Uninstall -RemoveData -ConfirmRemoveData`, and no verb takes a
+backup: create a manager backup before `Upgrade`.
+
+- `Install -Binary <exe> -Credential (Get-Credential) [-DataDir] [-UpdaterBinary]`:
+  first install, unchanged. Refuses when the `MinecraftUI` service exists.
+- `Upgrade -Binary <exe> [-UpdaterBinary <exe>]`: before touching anything,
+  requires the installed service with the installer command line, a valid
+  service `Environment`, no pending native self-update journal
+  (`C:\ProgramData\MinecraftUIUpdate\activation.json`), and a new x64 PE image
+  that answers `version` with `minecraft-ui <version>` within 15 s. It then
+  stops `MinecraftUI`, `MinecraftUIUpdateProbe` and `MinecraftUIUpdater`
+  (bounded 180 s each), waits up to 120 s for every process running from
+  `C:\Program Files\MinecraftUI` (manager and launchers) to exit, keeps the
+  current image as `minecraft-ui.exe.install-previous`, stages the new image as
+  `.install-next` inside the protected directory, verifies SHA-256, resets the
+  file to the inherited ACL with Administrators ownership and renames it into
+  place. It starts the service and polls `http://<MINECRAFT_UI_ADDR>/healthz`
+  (default 90 s, `-HealthTimeoutSeconds`). On failure it restores the previous
+  image the same way, restarts and health-checks it, and exits 1 ("Rolled
+  back"); if rollback also fails it exits 2 and names `-Action Recover`. The
+  self-updater's own `.previous`/`.next` scratch names are never used because
+  the updater refuses activation while they exist.
+- `Check`: read-only. Reports PASS/FAIL for the service, command line, account
+  (not LocalSystem/LocalService/NetworkService/RID-500, not a direct member of
+  local Administrators), `Environment`, runnable executable and version,
+  protected ACLs (service account RX without write/delete on Program Files and
+  the executable, Modify on data, no other principals or deny rules), updater
+  and probe identities when installed, pending updater journal, leftover
+  `.install-next` staging, Running state and `/healthz`. Exits 1 on any FAIL; a
+  stopped service is a failure. Nested group or domain-policy privilege is not
+  evaluated.
+- `Uninstall [-RemoveData -ConfirmRemoveData]`: stops and waits for the three
+  services and installed processes (aborting before any deletion if they do
+  not stop), deletes the services, waits until SCM no longer lists them and
+  removes `C:\Program Files\MinecraftUI`. The data directory and
+  `C:\ProgramData\MinecraftUIUpdate` are kept and listed unless both switches
+  are given; `-RemoveData` alone is refused without changes, and only the
+  canonical data path or a directory containing `manager.db` is deleted.
+  Idempotent; partial outcomes are listed and exit 1.
+- `Recover [-Binary <exe>] [-Credential (Get-Credential)]`: no-op when the
+  manager is running and healthy. Otherwise stops the service, replaces a
+  missing or unrunnable `minecraft-ui.exe` from `-Binary` or
+  `minecraft-ui.exe.install-previous`, recreates a missing service (requires
+  `-Credential`, existing data directory; reapplies install ACLs and the updater
+  dependency; address resets to `127.0.0.1:8080`), then starts and
+  health-checks. Refuses while a native self-update journal is pending.
+
+`.github/workflows/windows-installer.yml` runs
+`deploy/qualification/windows-installer.ps1` on hosted `windows-2022` and
+`windows-2025`: install v0.0.1, Check (Windows PowerShell 5.1 and pwsh 7),
+non-PE upgrade refused with the manager PID unchanged, upgrade to v0.0.2
+(version asserted from the executable and the service log
+`native service starting` record), upgrade to a fixture that answers `version`
+then exits 1 (rollback to v0.0.2 asserted), Recover after deleting the
+executable, Recover after deleting the service, idempotent Recover, Uninstall
+keeping data (twice), reinstall onto kept data, Uninstall -RemoveData, and an
+install with the updater/probe services followed by Check and Uninstall
+-RemoveData. It does not exercise updater activation, upgrade with
+`-UpdaterBinary`, physical hosts, Windows 10/11 client editions or game
+workloads.
+
 For each Windows family, record OS build, architecture, binary SHA-256, Java
 version/hash, Minecraft tuple, paths including spaces/Unicode, and results of:
 
@@ -46,9 +112,10 @@ version/hash, Minecraft tuple, paths including spaces/Unicode, and results of:
    autostart. Probe boot GUID availability under the actual service account.
 7. Fill JVM stdin without reading: writes must fail promptly and save-on retries
    remain bounded/visible. Verify PIPE_NOWAIT setup on this Windows family.
-8. Upgrade: Stop-Service and WAIT for STOPPED plus old JVM/launcher exit before
-   replacing the executable. Verify replacement/rollback under ACLs. Start service
-   and verify autostart. Never overwrite a running Windows executable.
+8. Upgrade: use `install.ps1 -Action Upgrade`, which stops and waits for
+   STOPPED plus old JVM/launcher exit before replacing the executable and
+   rolls back on failed health. Verify autostart of enabled instances with
+   running games. Never overwrite a running Windows executable.
 9. Test concurrent stopped edits/start, token rejection, private ACL access denial,
    long/Unicode paths and argv quoting without shell interpolation.
 

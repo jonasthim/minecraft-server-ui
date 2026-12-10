@@ -1,0 +1,94 @@
+name: Windows installer lifecycle
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - deploy/windows/**
+      - deploy/qualification/windows-installer.ps1
+      - .github/workflows/windows-installer.yml
+permissions:
+  contents: read
+jobs:
+  windows-installer:
+    name: Windows installer lifecycle ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          architecture: x64
+          cache-dependency-path: go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          architecture: x64
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Record exact native candidate
+        shell: bash
+        run: |
+          test "$RUNNER_ARCH" = X64
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(go env GOHOSTOS)" = windows
+          mkdir -p installer-results installer-input
+          git rev-parse HEAD > installer-results/commit.txt
+          go version > installer-results/go-version.txt
+          echo "$RUNNER_OS $RUNNER_ARCH $ImageOS $ImageVersion" > installer-results/runner.txt
+      - name: Build two manager versions, the updater and a broken fixture
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          npm ci --prefix web
+          npm run build --prefix web
+          go build -trimpath -ldflags '-s -w -X main.version=v0.0.1' -o installer-input/manager-v1.exe ./cmd/minecraft-ui
+          go build -trimpath -ldflags '-s -w -X main.version=v0.0.2' -o installer-input/manager-v2.exe ./cmd/minecraft-ui
+          go build -trimpath -ldflags '-s -w -X main.version=v0.0.2' -o installer-input/updater.exe ./cmd/minecraft-ui-update
+          # Broken manager: answers "version" like a real build, then exits 1
+          # for every other command so service start and health must fail.
+          fixture="$RUNNER_TEMP/broken-manager"
+          mkdir -p "$fixture"
+          cat > "$fixture/main.go" <<'EOF'
+          package main
+
+          import (
+          	"fmt"
+          	"os"
+          )
+
+          func main() {
+          	if len(os.Args) == 2 && os.Args[1] == "version" {
+          		fmt.Println("minecraft-ui v0.0.3-broken")
+          		return
+          	}
+          	os.Exit(1)
+          }
+          EOF
+          printf 'module example.invalid/brokenmanager\n\ngo 1.22\n' > "$fixture/go.mod"
+          (cd "$fixture" && go build -trimpath -o "$GITHUB_WORKSPACE/installer-input/manager-broken.exe" .)
+      - name: Exercise installer lifecycle through real SCM
+        shell: pwsh
+        timeout-minutes: 30
+        run: |
+          $in = Join-Path $env:GITHUB_WORKSPACE 'installer-input'
+          & ./deploy/qualification/windows-installer.ps1 -BinaryV1 (Join-Path $in 'manager-v1.exe') -BinaryV2 (Join-Path $in 'manager-v2.exe') -BrokenBinary (Join-Path $in 'manager-broken.exe') -UpdaterBinary (Join-Path $in 'updater.exe') -OutputDirectory (Join-Path $env:GITHUB_WORKSPACE 'installer-results')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Retain allowlisted installer diagnostics only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer-${{ matrix.os }}-${{ github.sha }}
+          path: |
+            installer-results/*.txt
+            installer-results/*.json
+          if-no-files-found: error
+          retention-days: 14
