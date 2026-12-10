@@ -418,3 +418,48 @@ func TestWindowsProcessIdentityInitialWaitRequiresKnownResult(t *testing.T) {
 		})
 	}
 }
+
+func TestRetrySharingRetriesOnlyTransientSharingErrors(t *testing.T) {
+	calls := 0
+	err := retrySharing(func() error {
+		calls++
+		if calls < 3 {
+			return windows.ERROR_ACCESS_DENIED
+		}
+		return nil
+	}, func(time.Duration) {})
+	if err != nil || calls != 3 {
+		t.Fatalf("transient: calls=%d err=%v", calls, err)
+	}
+	calls = 0
+	err = retrySharing(func() error { calls++; return windows.ERROR_FILE_NOT_FOUND }, func(time.Duration) {})
+	if !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || calls != 1 {
+		t.Fatalf("permanent: calls=%d err=%v", calls, err)
+	}
+	calls = 0
+	err = retrySharing(func() error { calls++; return windows.ERROR_SHARING_VIOLATION }, func(time.Duration) {})
+	if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) || calls != replaceSharingAttempts {
+		t.Fatalf("bounded: calls=%d err=%v", calls, err)
+	}
+}
+
+func TestReplaceFileSucceedsAfterReaderClosesTarget(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "identity.json")
+	if err := os.WriteFile(target, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// A reader without FILE_SHARE_DELETE blocks MoveFileEx until it closes.
+	name, _ := windows.UTF16PtrFromString(target)
+	h, err := windows.CreateFile(name, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { time.Sleep(150 * time.Millisecond); windows.CloseHandle(h) }()
+	if err = WriteJSON(target, map[string]string{"v": "new"}); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(target); string(data) != `{"v":"new"}` {
+		t.Fatalf("target = %s", data)
+	}
+}

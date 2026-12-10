@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/jonasthim/minecraft-server-ui/internal/domain"
@@ -170,7 +171,34 @@ func replaceFile(from, to string) error {
 	if err != nil {
 		return err
 	}
-	return windows.MoveFileEx(a, b, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+	return retrySharing(func() error {
+		return windows.MoveFileEx(a, b, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+	}, time.Sleep)
+}
+
+// replaceSharingAttempts bounds retries of a replace that Windows refuses
+// because another process (a status reader, antivirus) has the target open
+// without delete sharing. Qualification saw a recovery launcher exit on one
+// such ERROR_ACCESS_DENIED while publishing identity.json.
+const replaceSharingAttempts = 40
+
+func retrySharing(op func() error, sleep func(time.Duration)) error {
+	var err error
+	delay := 10 * time.Millisecond
+	for attempt := 0; attempt < replaceSharingAttempts; attempt++ {
+		if err = op(); err == nil || !transientSharing(err) {
+			return err
+		}
+		sleep(delay)
+		if delay < 100*time.Millisecond {
+			delay *= 2
+		}
+	}
+	return err
+}
+
+func transientSharing(err error) bool {
+	return errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_LOCK_VIOLATION)
 }
 func prepareChild(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_SUSPENDED | windows.CREATE_NO_WINDOW}
