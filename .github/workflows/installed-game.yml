@@ -36,10 +36,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - os: ubuntu-22.04
+            goos: linux
+            extension: ''
           - os: ubuntu-24.04
             goos: linux
             extension: ''
           - os: windows-2022
+            goos: windows
+            extension: .exe
+          - os: windows-2025
             goos: windows
             extension: .exe
     steps:

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Disposable GitHub-hosted Ubuntu24.04 only. Never run on a user's installation.
+# Disposable GitHub-hosted Ubuntu 22.04/24.04 only. Never run on a user's installation.
 set -euo pipefail
 umask 077
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted && $EUID == 0 ]] || { echo 'FAIL hosted_root_required' >&2; exit 2; }
@@ -23,7 +23,7 @@ done
 ! id minecraft-ui &>/dev/null || { echo 'FAIL existing_service_account' >&2; exit 2; }
 ! getent group minecraft-ui &>/dev/null || { echo 'FAIL existing_service_group' >&2; exit 2; }
 . /etc/os-release
-[[ $ID == ubuntu && $VERSION_ID == 24.04 && $(uname -m) == x86_64 ]] || { echo 'FAIL host_not_allowlisted' >&2; exit 2; }
+[[ $ID == ubuntu && ($VERSION_ID == 22.04 || $VERSION_ID == 24.04) && $(uname -m) == x86_64 ]] || { echo 'FAIL host_not_allowlisted' >&2; exit 2; }
 scratch=$(mktemp -d /tmp/minecraft-game-acceptance.XXXXXX)
 owned=0
 borrowed_bin_mode=

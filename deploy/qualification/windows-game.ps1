@@ -1,4 +1,4 @@
-# Fresh disposable GitHub-hosted WindowsServer2022 Administrator only.
+# Fresh disposable GitHub-hosted Windows Server 2022/2025 Administrator only.
 param(
  [Parameter(Mandatory=$true)][string]$Binary,
  [Parameter(Mandatory=$true)][string]$OutputDirectory,
@@ -10,7 +10,7 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
 $administrator = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $administrator.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'administrator_required' }
 $os = Get-CimInstance Win32_OperatingSystem
-if ($os.Caption -notmatch 'Windows Server 2022' -or [Environment]::Is64BitOperatingSystem -ne $true) { throw 'host_not_allowlisted' }
+if ($os.Caption -notmatch 'Windows Server 20(22|25)' -or [Environment]::Is64BitOperatingSystem -ne $true) { throw 'host_not_allowlisted' }
 foreach ($path in @($Binary,$OutputDirectory)) {
  $item = Get-Item -LiteralPath $path
  if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'unsafe_input_path' }
