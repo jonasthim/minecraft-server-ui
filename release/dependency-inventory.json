@@ -18,9 +18,9 @@
     "notices": "All root and linked Go package-ancestor legal files; root npm legal files; explicit copied notices"
   },
   "inputs": {
-    "go.mod": "c1b466ca9a3194031390bbed0c56735f43ea3a49cc3473a3844e5f68920e6282",
+    "go.mod": "82806401db8b00473f8f215a62e95acb8193ce40f12e2f72bf70b472ab204d24",
     "go.sum": "59bbe38eea4ebe0a97a2fce5b896321481215c9a2d90da117a90c0aab62dc9bd",
-    "web/package-lock.json": "8f924ed92ec30b3f5c33235e0f588abeda9542ecb9863ec8be31669795bc6bf2"
+    "web/package-lock.json": "0a664ddba4b2280c85f69236deddfe54b2b0e81d1f117eeb3f39ebd2e2cdbe17"
   },
   "components": [
     {
@@ -703,7 +703,7 @@
     {
       "ecosystem": "go-toolchain",
       "name": "Go",
-      "version": "go1.27.0",
+      "version": "go1.27.5",
       "packages": {
         "linux": [
           "archive/tar",
@@ -835,6 +835,7 @@
           "internal/godebugs",
           "internal/goexperiment",
           "internal/goos",
+          "internal/mediatype",
           "internal/msan",
           "internal/nettrace",
           "internal/oserror",
@@ -1070,6 +1071,7 @@
           "internal/godebugs",
           "internal/goexperiment",
           "internal/goos",
+          "internal/mediatype",
           "internal/msan",
           "internal/nettrace",
           "internal/oserror",
@@ -1791,9 +1793,9 @@
     {
       "ecosystem": "npm",
       "name": "react-router",
-      "version": "7.18.3",
+      "version": "7.18.7",
       "location": "node_modules/react-router",
-      "integrity": "sha512-gyXgtdr5uACJ5b1Q4udzjVV+tb/rlHIMJKuJ0e89R4Kzgz47z/rgP0dIKxktqIEUhDHluGTPJJH/wRha7CyqsA==",
+      "integrity": "sha512-nXl672FFobymVY/Ywbo0DnlXV/+VXOB5pOslCeuVqoegwwL7sau2yASdyGoWHvPRxAoqUBrAiFZRdli4nT7Wow==",
       "license": "MIT",
       "notices": [
         {
@@ -1806,9 +1808,9 @@
     {
       "ecosystem": "npm",
       "name": "react-router-dom",
-      "version": "7.18.3",
+      "version": "7.18.7",
       "location": "node_modules/react-router-dom",
-      "integrity": "sha512-ytVbyBBM7vMfRCam25r0WMhSVSom909A8p+8m0/f1w853dz/xfFu6etAT2SEbVoSnI+ZoPRDqIsQXVT89gp7kg==",
+      "integrity": "sha512-EBWBKV1TjvScebAIvidowN0Bfh9Bg7p54IDBRVJkFXz0wBKTBblDNLxUvCewx/GdzTiC7VWV/MOjWqsLWEMygA==",
       "license": "MIT",
       "notices": [
         {
@@ -1866,9 +1868,9 @@
     {
       "ecosystem": "npm",
       "name": "set-cookie-parser",
-      "version": "2.7.2",
+      "version": "2.7.3",
       "location": "node_modules/set-cookie-parser",
-      "integrity": "sha512-oeM1lpU/UvhTxw+g3cIfxXHyJRc/uidd3yK1P242gzHds0udQBYzs3y8j4gCCW+ZJ7ad0yctld8RYO+bdurlvw==",
+      "integrity": "sha512-irZHtTqurLna57KQG/s+fzOwv/J6XSH4cs8M/vsrY3uCaQ3S6+QJguAH0WdN47SXlk82voMZ4naWMQf8fdEoIg==",
       "license": "MIT",
       "notices": [
         {

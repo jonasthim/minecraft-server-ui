@@ -1,6 +1,6 @@
 # Development
 
-Use Go 1.27.0 (see `go.mod`), Node.js 24 and npm. GNU Make is needed for the repository targets; Windows PowerShell can run their Go/npm commands directly. Install locked dependencies with `make deps` (`go mod download` and `npm ci` in `web`).
+Use Go 1.27.5 (see `go.mod`), Node.js 24 and npm. GNU Make is needed for the repository targets; Windows PowerShell can run their Go/npm commands directly. Install locked dependencies with `make deps` (`go mod download` and `npm ci` in `web`).
 
 For the embedded application, run `make build` and `./bin/minecraft-ui serve`, then open `http://127.0.0.1:8080`. This creates private local state under `./data` by default. An empty database presents administrator setup, followed by the server list and **Create your first server**. Creating settings does not install or start Minecraft. See [identity.md](identity.md) for access controls.
 

@@ -3,6 +3,9 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+  schedule:
+    # Weekly, so newly published advisories surface without a code change.
+    - cron: '17 5 * * 1'
 permissions:
   contents: read
 jobs:
@@ -111,3 +114,29 @@ jobs:
       - name: Check dependency notices
         if: runner.os == 'Linux'
         run: make check-notices
+
+  security:
+    name: Dependency vulnerabilities
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Go vulnerabilities reachable from manager code
+        # Pinned scanner version; reports only vulnerabilities the code calls.
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+      - name: Web dependencies (high and critical)
+        working-directory: web
+        run: npm audit --audit-level=high
+      - name: Game-client harness dependencies (high and critical)
+        working-directory: deploy/qualification/game-client
+        run: npm audit --audit-level=high

@@ -1875,7 +1875,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-go-toolchain: Go @ go1.27.0
+go-toolchain: Go @ go1.27.5
 
 --- LICENSE ---
 Copyright 2009 The Go Authors.
@@ -3258,7 +3258,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-npm: react-router @ 7.18.3
+npm: react-router @ 7.18.7
 
 --- LICENSE.md ---
 MIT License
@@ -3286,7 +3286,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-npm: react-router-dom @ 7.18.3
+npm: react-router-dom @ 7.18.7
 
 --- LICENSE.md ---
 MIT License
@@ -3401,7 +3401,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-npm: set-cookie-parser @ 2.7.2
+npm: set-cookie-parser @ 2.7.3
 
 --- LICENSE ---
 The MIT License (MIT)
