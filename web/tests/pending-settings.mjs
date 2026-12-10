@@ -21,6 +21,7 @@ try{
   if(path==='/auth/me')return json({user:{id:account,username:'fixture',display_name:'Fixture',role,local:true,disabled:false},csrf_token:'fixture-csrf'});
   if(path==='/auth/logout')return route.fulfill({status:204});
   if(path==='/jobs')return json({jobs:[]});
+  if(path==='/system/update')return json({current_version:'0.0.0-dev',schema:16,trust_configured:false,activation_available:false,disabled_reason:'Release trust is not configured.',schema_policy:'unchanged_schema_only',stages:[],staging_error:''});
   if(path==='/instances')return json({instances:Object.values(details)});
   if(method!=='GET')writes.push({path,method,input:request.postDataJSON(),csrf:request.headers()['x-csrf-token']});
   if(/^\/instances\/(alpha|beta)$/.test(path))return json({detail:details[path.split('/')[2]]});

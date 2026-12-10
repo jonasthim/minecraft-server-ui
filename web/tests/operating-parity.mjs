@@ -74,7 +74,11 @@ try {
     if (path === '/auth/status') return json({ needs_setup: false, local_login_enabled: true, oidc_enabled: false });
     if (path === '/auth/me') return json({ user: { id: 1, username: 'admin', display_name: 'Fixture admin', email: '', role, disabled: false, local: true }, csrf_token: 'fixture' });
     if (path === '/auth/logout') { role = 'viewer'; return route.fulfill({ status: 204 }); }
+    // Shell chrome: header job activity and the admin update banner.
+    if (path === '/jobs') return json({ jobs: [] });
+    if (path === '/system/update') return json({ current_version: '0.0.0-dev', schema: 16, trust_configured: false, activation_available: false, disabled_reason: 'Release trust is not configured.', schema_policy: 'unchanged_schema_only', stages: [], staging_error: '' });
     if (path === '/instances') return json({ instances: [detail('alpha'), detail('beta')] });
+    if (/^\/instances\/(alpha|beta)\/pending-settings$/.test(path)) return json({ revision: 0, draft: null, base_updated_at: new Date(now).toISOString(), updated_at: new Date(now).toISOString(), updated_by: 0, stale: false });
     if (/^\/instances\/(alpha|beta)$/.test(path)) return json({ detail: detail(path.split('/')[2]) });
     if (path.endsWith('/lifecycle')) { if (holdLifecycle) { lifecycleReadsHeld++; await new Promise(resolve => lifecycleReleases.push(resolve)); } return json({ installed: false, process: 'running', process_running: true, readiness: 'starting', autostart_desired: false, autostart_applied: null }); }
     if (path.endsWith('/players')) return json({ snapshot: { instance_id: path.split('/')[2], generation: 'fixture', observed_at: new Date(now - (path.includes('beta') ? 600000 : 0)).toISOString(), known: true, complete: true, count: path.includes('beta') ? 99 : 2, players: [], gap: false, reason: '' } });

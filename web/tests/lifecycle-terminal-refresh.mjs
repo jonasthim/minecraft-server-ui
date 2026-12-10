@@ -33,8 +33,12 @@ try {
       const fail = message => route.fulfill({ status: 503, json: { error: { code: 'fixture_failure', message } } });
       if (path === '/auth/status') return json({ needs_setup: false, local_login_enabled: true, oidc_enabled: false });
       if (path === '/auth/me') return json({ user: { id: 1, username: 'admin', display_name: 'Admin', email: '', role: 'admin', disabled: false, local: true }, csrf_token: 'fixture' });
+      // Shell chrome: header job activity and the admin update banner.
+      if (path === '/jobs') return json({ jobs: [] });
+      if (path === '/system/update') return json({ current_version: '0.0.0-dev', schema: 16, trust_configured: false, activation_available: false, disabled_reason: 'Release trust is not configured.', schema_policy: 'unchanged_schema_only', stages: [], staging_error: '' });
       if (path === '/instances') return json({ instances: [detail] });
       if (path === '/instances/alpha/players') return json({ snapshot: { instance_id: 'alpha', generation: '', observed_at: '0001-01-01T00:00:00Z', known: false, complete: false, count: 0, players: [], gap: true, reason: 'Unknown fixture roster' } });
+      if (path === '/instances/alpha/pending-settings') return json({ revision: 0, draft: null, base_updated_at: detail.instance.updated_at, updated_at: detail.instance.updated_at, updated_by: 0, stale: false });
       if (path === '/instances/alpha/metrics') return json({ instance_id: 'alpha', resolution: 'raw', interval_seconds: 30, points: [], cpu_convention: 'Fixture' });
       if (path === '/instances/alpha') {
         detailReads++;
