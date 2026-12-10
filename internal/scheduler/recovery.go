@@ -459,12 +459,31 @@ func (s *Service) admitRecoveryStart(ctx context.Context, id, attempt string, st
 	if json.Unmarshal([]byte(raw), &expected) != nil {
 		return empty, domain.E(domain.CodeConflict, "invalid recovery generation")
 	}
-	current, err := s.config.Native.Identity(ctx, id)
-	if err != nil || current != expected {
+	// Read errors (not mismatches) can be transient on Windows, where a state
+	// file is briefly held by another reader; retry those a few times before
+	// blocking the attempt for review.
+	var current domain.ProcessIdentity
+	var observed supervisor.Observation
+	for try := 0; ; try++ {
+		current, err = s.config.Native.Identity(ctx, id)
+		if err == nil {
+			observed, err = s.config.Native.Inspect(ctx, current)
+		}
+		if err == nil || try == 4 || ctx.Err() != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	if err != nil {
+		return empty, domain.E(domain.CodeConflict, "native exit state could not be read before recovery")
+	}
+	if current != expected {
 		return empty, domain.E(domain.CodeConflict, "native generation changed before recovery")
 	}
-	observed, err := s.config.Native.Inspect(ctx, current)
-	if err != nil || !proof(current, observed, s.now()) || generation(current) != gen {
+	if !proof(current, observed, s.now()) || generation(current) != gen {
 		return empty, domain.E(domain.CodeConflict, "exact unexpected exit is no longer proven")
 	}
 	_, allowed, err := s.retryDelay(ctx, id, s.now())

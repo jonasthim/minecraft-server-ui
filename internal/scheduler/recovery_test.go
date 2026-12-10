@@ -18,9 +18,15 @@ type nativeFake struct {
 	id          domain.ProcessIdentity
 	observation supervisor.Observation
 	err         error
+	// failReads makes the next Identity calls fail like a briefly held file.
+	failReads int
 }
 
 func (n *nativeFake) Identity(context.Context, string) (domain.ProcessIdentity, error) {
+	if n.failReads > 0 {
+		n.failReads--
+		return domain.ProcessIdentity{}, errors.New("sharing violation")
+	}
 	return n.id, n.err
 }
 func (n *nativeFake) Inspect(context.Context, domain.ProcessIdentity) (supervisor.Observation, error) {
@@ -340,5 +346,31 @@ func TestDeliberateStopWithUncertainIdentitySuspendsRecovery(t *testing.T) {
 				t.Fatal(status, err)
 			}
 		})
+	}
+}
+
+func TestRecoveryGuardRetriesTransientNativeReadErrors(t *testing.T) {
+	database, s, now, _, _ := setup(t)
+	if _, e := database.Exec(`UPDATE users SET role='admin' WHERE id=1`); e != nil {
+		t.Fatal(e)
+	}
+	native := &nativeFake{id: domain.ProcessIdentity{InstanceID: "alpha", PID: 123, StartIdentity: "one", StartedAt: now.Add(-time.Hour)}}
+	s.config.Native = native
+	if _, e := s.ConfigureRecovery(t.Context(), "alpha", true, domain.User{ID: 1, Role: domain.RoleAdmin}); e != nil {
+		t.Fatal(e)
+	}
+	native.observation = supervisor.Observation{State: domain.StateCrashed, Exit: &launcher.Exit{Identity: native.id, ExitedAt: *now, ExitCode: 1}}
+	if e := s.ObserveRecovery(t.Context()); e != nil {
+		t.Fatal(e)
+	}
+	status, _ := s.Recovery(t.Context(), "alpha")
+	*now = status.Attempts[0].DueAt
+	native.failReads = 2
+	started := false
+	if _, e := s.admitRecoveryStart(t.Context(), "alpha", status.Attempts[0].ID, func() (domain.ProcessIdentity, error) {
+		started = true
+		return native.id, nil
+	}); e != nil || !started {
+		t.Fatalf("transient read blocked recovery: started=%v err=%v", started, e)
 	}
 }

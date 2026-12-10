@@ -1111,8 +1111,15 @@ def await_recovery(api, identity, minimum, limit):
 def recovery_summary(api):
     value = api.request(PREFIX + "/recovery")
     states = [a.get("state") for a in value.get("attempts", []) if isinstance(a, dict)]
+    blocked = []
+    for attempt in value.get("attempts", [])[:8]:
+        job = attempt.get("job_id") if isinstance(attempt, dict) and attempt.get("state") == "blocked" else None
+        if isinstance(job, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", job):
+            # Authored job messages only, as codes or short fingerprints.
+            blocked.extend(api.job_diagnostics(job))
     return {"enabled": value.get("enabled") is True,
             "attempt_states": [s if isinstance(s, str) and re.fullmatch(r"[a-z_]{1,32}", s) else "unclassified" for s in states][:8],
+            "blocked_job_diagnostics": sorted(set(blocked))[:8],
             "suspended": "Three restart attempts" in str(value.get("reason", ""))}
 
 
