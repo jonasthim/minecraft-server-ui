@@ -186,6 +186,52 @@ func TestWaitExitClassifiesExpiredAndCancelledContextsBeforeProbe(t *testing.T) 
 		t.Fatalf("cancelled wait err=%v category=%q", err, StopFailureCategory(err))
 	}
 }
+func TestWaitExitRetriesTransientProbeFailures(t *testing.T) {
+	s, err := New(Config{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := staleIdentity(t)
+	brokerErr := errors.New("injected broker timeout")
+	calls := 0
+	s.waitProbe = func(context.Context, domain.ProcessIdentity) (bool, error) {
+		calls++
+		if calls < maxConsecutiveWaitProbeFailures {
+			return false, brokerErr
+		}
+		return false, nil
+	}
+	err = s.waitExit(context.Background(), id)
+	if calls != maxConsecutiveWaitProbeFailures || errors.Is(err, brokerErr) || StopFailureCategory(err) == StopFailureProcessProbe {
+		t.Fatalf("transient probe failures ended the wait: calls=%d err=%v category=%q", calls, err, StopFailureCategory(err))
+	}
+
+	calls = 0
+	s.waitProbe = func(context.Context, domain.ProcessIdentity) (bool, error) {
+		calls++
+		return false, brokerErr
+	}
+	err = s.waitExit(context.Background(), id)
+	if calls != maxConsecutiveWaitProbeFailures || !errors.Is(err, brokerErr) || StopFailureCategory(err) != StopFailureProcessProbe {
+		t.Fatalf("persistent probe failure was not reported: calls=%d err=%v category=%q", calls, err, StopFailureCategory(err))
+	}
+
+	calls = 0
+	s.waitProbe = func(context.Context, domain.ProcessIdentity) (bool, error) {
+		calls++
+		if calls%2 == 1 {
+			return true, nil
+		}
+		return false, brokerErr
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	err = s.waitExit(ctx, id)
+	if StopFailureCategory(err) != StopFailureProcessWaitTimeout || calls < 6 {
+		t.Fatalf("interleaved live observations should reset the failure count: calls=%d err=%v category=%q", calls, err, StopFailureCategory(err))
+	}
+}
+
 func TestAlreadyDeadStopPreservesFinalFailure(t *testing.T) {
 	for _, kind := range []string{"forced", "recovery", "missing", "crashed", "clean"} {
 		t.Run(kind, func(t *testing.T) {

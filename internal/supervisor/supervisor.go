@@ -141,7 +141,17 @@ type Supervisor struct {
 	starts      sync.WaitGroup
 	closing     bool
 	sendControl func(context.Context, domain.ProcessIdentity, string, launcher.Request) (launcher.Response, error)
+	// waitProbe overrides the exit-wait probe in package tests only.
+	waitProbe func(context.Context, domain.ProcessIdentity) (bool, error)
 }
+
+// A stop can poll the privileged identity broker hundreds of times while a
+// JVM saves under heavy load. Isolated probe failures never prove exit, so the
+// wait retries them; only a persistent failure ends the wait early.
+const (
+	maxConsecutiveWaitProbeFailures = 4
+	waitProbeRetryDelay             = 250 * time.Millisecond
+)
 
 var _ domain.ProcessSupervisor = (*Supervisor)(nil)
 
@@ -435,14 +445,28 @@ func (s *Supervisor) waitExit(ctx context.Context, id domain.ProcessIdentity) er
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
 	lastObservedAlive := true
+	probe := s.probe
+	if s.waitProbe != nil {
+		probe = s.waitProbe
+	}
+	failures := 0
 	for {
-		alive, err := s.probe(ctx, id)
+		alive, err := probe(ctx, id)
 		if err != nil {
 			if ctx.Err() != nil {
 				return stopWaitContextFailure(ctx.Err(), lastObservedAlive)
 			}
-			return wrapStopFailure(StopFailureProcessProbe, err)
+			if failures++; failures >= maxConsecutiveWaitProbeFailures {
+				return wrapStopFailure(StopFailureProcessProbe, err)
+			}
+			select {
+			case <-ctx.Done():
+				return stopWaitContextFailure(ctx.Err(), lastObservedAlive)
+			case <-time.After(waitProbeRetryDelay):
+			}
+			continue
 		}
+		failures = 0
 		lastObservedAlive = alive
 		if !alive {
 			// Wait for launcher bookkeeping/lock release as well as the JVM itself.
