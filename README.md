@@ -2,11 +2,11 @@
 
 A native Go application with an embedded React 19/Mantine UI and SQLite state for managing local Minecraft Java servers. It provides separate server instances, managed Java runtimes, console output, backups, content management and observation tools.
 
-This branch is in development. [GitHub Actions](https://github.com/jonasthim/minecraft-server-ui/actions) runs native Go race tests and builds on Ubuntu 24.04 and Windows Server 2022, plus frontend, API and dependency-notice checks. The six [Linux installer scenarios](docs/reports/task30-linux-qualification.md#accepted-ubuntu-installer-milestone) pass on Ubuntu 22.04 and 24.04. Real Minecraft/client workflows, the compatibility matrix and broader native-host release qualification remain open. Passing CI does not establish stable release support. See the [implementation ledger](docs/IMPLEMENTATION.md) for current evidence and remaining work.
+Release status: 1.0 is being qualified and has not been published yet. GitHub Actions runs native Go race tests and builds on Ubuntu 24.04 and Windows Server 2022, frontend, API, dependency-notice and weekly vulnerability checks. The installed-game workflow plays real headless servers with a scripted client on Ubuntu 22.04/24.04 and Windows Server 2022/2025 for the required version matrix (1.12.2, 1.16.5, 1.18.2, 1.20.5, 1.21.9 with MSMP, 26.1, 26.3, plus Paper, Fabric, Forge and NeoForge), covering install, start, gameplay, online backup and restore, manager restart, deliberate stop and bounded crash recovery. The six [Linux installer scenarios](docs/reports/task30-linux-qualification.md#accepted-ubuntu-installer-milestone) pass on Ubuntu 22.04 and 24.04. Windows 10, Windows 11 and Windows Server 2019 are not tested, and Debian is not a target. See the [implementation ledger](docs/IMPLEMENTATION.md) for the evidence behind each claim.
 
 ## Try the local UI
 
-Install Go 1.27.0, Node.js 24 and npm, plus GNU Make for these commands. From this checkout:
+Install Go 1.27.5, Node.js 24 and npm, plus GNU Make for these commands. From this checkout:
 
 ```sh
 make deps
