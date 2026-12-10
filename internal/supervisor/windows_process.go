@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/jonasthim/minecraft-server-ui/internal/domain"
 	"github.com/jonasthim/minecraft-server-ui/internal/launcher"
@@ -45,6 +46,8 @@ func (s *Supervisor) platformStart(ctx context.Context, id string) error {
 		return fmt.Errorf("start native launcher: %w", err)
 	}
 	running := &child{stdin: file, done: make(chan struct{}), stderr: stderr}
+	launched := time.Now()
+	slog.Info("native launcher started", "instance", id, "pid", cmd.Process.Pid)
 	s.mu.Lock()
 	s.children[id] = running
 	s.mu.Unlock()
@@ -52,7 +55,9 @@ func (s *Supervisor) platformStart(ctx context.Context, id string) error {
 		running.err = cmd.Wait()
 		stdin.Close()
 		if running.err != nil {
-			slog.Warn("native launcher exited with an error", "instance", id, "error", running.err, "stderr_tail", stderr.String())
+			slog.Warn("native launcher exited with an error", "instance", id, "pid", cmd.Process.Pid, "elapsed_ms", time.Since(launched).Milliseconds(), "error", running.err, "stderr_tail", stderr.String())
+		} else {
+			slog.Info("native launcher exited", "instance", id, "pid", cmd.Process.Pid, "elapsed_ms", time.Since(launched).Milliseconds())
 		}
 		close(running.done)
 		s.mu.Lock()

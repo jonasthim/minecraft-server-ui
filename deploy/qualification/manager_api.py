@@ -84,11 +84,13 @@ def manager_log_summary(limit=60):
         if isinstance(tail, str):
             # Launcher stderr: one bounded, filtered line at a time.
             for raw in tail.replace("\\", "/").splitlines()[-20:]:
-                text = raw.strip()[:200]
-                if text and SAFE_LOG_TEXT.fullmatch(text) and not SECRET_HINT.search(text):
+                # Mask characters outside the safe set instead of dropping
+                # the line; lines that look secret-bearing stay suppressed.
+                text = re.sub(r"[^A-Za-z0-9 :;,._/()'%-]", "?", raw.strip())[:200]
+                if text and not SECRET_HINT.search(text):
                     print("MANAGERLOG   launcher: " + text, file=sys.stderr)
                 elif text:
-                    print("MANAGERLOG   launcher: unprintable", file=sys.stderr)
+                    print("MANAGERLOG   launcher: suppressed", file=sys.stderr)
     sys.stderr.flush()
 
 
