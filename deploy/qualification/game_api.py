@@ -1174,8 +1174,20 @@ def stall_watch(identity, java_major, after=40):
 
 def wait_game(api):
     until = time.monotonic() + 180
+    transient = 0
     while time.monotonic() < until:
-        state = api.request(PREFIX + "/console/status")["state"]
+        try:
+            state = api.request(PREFIX + "/console/status")["state"]
+        except Failure as error:
+            # Status answers 503 while a just-replaced JVM's identity or
+            # process cannot be read yet (crash recovery). Tolerate a short
+            # run of those; anything else, or a persistent 503, fails.
+            if error.code != "api_http_status" or error.evidence.get("http_status") != 503 or transient >= 10:
+                raise
+            transient += 1
+            time.sleep(2)
+            continue
+        transient = 0
         if all(state.get(k) is True for k in ("process_running", "control_connected", "game_ready", "required_settings_verified", "ready_for_use")):
             return
         time.sleep(2)
