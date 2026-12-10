@@ -288,13 +288,17 @@ function Set-InstallAcls([string]$AccountName, [string]$Data) {
  Stop-ManagedService $probeService
  $left = Stop-ProcessesOwnedBy $candidates
  if ($left -gt 0) { throw "$left process(es) of the old or new service account are still running; refusing to change ACLs." }
+ $adminsOnly = @('S-1-5-18','S-1-5-32-544')
  $allowed = @('S-1-5-18','S-1-5-32-544',$accountSid)
- foreach ($pair in @(@($target,'RX'),@($Data,'M'))) {
+ # Under Program Files the account never owns an entry or holds an explicit
+ # ACE; it gets RX only through inheritance from the root. In data its own
+ # explicit ACEs (manager private directories) and ownership are kept.
+ foreach ($pair in @(@($target,'RX',$adminsOnly),@($Data,'M',$allowed))) {
   $root = $pair[0]
   Lock-RootToAdministrators $root
-  # 3. Stale owners pass to Administrators; the current account's own explicit
-  # ACEs (manager private directories) are kept.
-  $links = Repair-TreeAccess $root $allowed 'S-1-5-32-544'
+  # 3. Owners and explicit ACEs outside the tree's allowed set are removed;
+  # stale owners pass to Administrators.
+  $links = Repair-TreeAccess $root $pair[2] 'S-1-5-32-544'
   if ($links -gt 0) { Write-Output "WARN $links junction/symbolic link(s) in $root were not followed or modified; review them." }
   # 4. Inherited grant on the root only. The service account can modify only
   # data, never the executable.
@@ -569,6 +573,28 @@ function Invoke-Check {
  if (Test-Path -LiteralPath ($managerExe + $rollbackSuffix)) { Write-Output ('INFO rollback executable present: minecraft-ui.exe' + $rollbackSuffix) }
  foreach ($scratch in @($managerExe + $stagingSuffix, $updaterExe + $stagingSuffix)) {
   if (Test-Path -LiteralPath $scratch) { Report $false 'no interrupted installer staging file' $scratch }
+ }
+ if ($accountSid -and (Test-Path -LiteralPath $target)) {
+  # Every entry under Program Files: owner Administrators/SYSTEM, explicit
+  # ACEs only for Administrators/SYSTEM (plus the account's RX on the root).
+  $script:targetProblems = @()
+  $script:checkAccountSid = $accountSid
+  Invoke-TreeNoFollow $target {
+   param($Path, $IsDir)
+   $acl = Get-Acl -LiteralPath $Path
+   $owner = $null; try { $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value } catch {}
+   if ($owner -notin @('S-1-5-18','S-1-5-32-544')) { $script:targetProblems += ('owner of ' + $Path) }
+   foreach ($rule in $acl.Access) {
+    if ($rule.IsInherited) { continue }
+    $sid = Get-SidOf $rule.IdentityReference
+    $rootGrant = ($Path -ieq $target -and $sid -eq $script:checkAccountSid)
+    if ($sid -notin @('S-1-5-18','S-1-5-32-544') -and -not $rootGrant) { $script:targetProblems += ('explicit ACE for ' + $rule.IdentityReference + ' on ' + $Path) }
+   }
+  } {
+   param($Path, $IsDir)
+   $script:targetProblems += ('reparse point ' + $Path)
+  }
+  Report ($script:targetProblems.Count -eq 0) 'Program Files tree: Administrators/SYSTEM owners, no other explicit ACEs' (($script:targetProblems | Select-Object -First 5) -join '; ')
  }
  if ($accountSid) {
   foreach ($entry in @(@{Path=$target;Rights='ReadAndExecute';Protected=$true}, @{Path=$managerExe;Rights='ReadAndExecute';Protected=$false}, @{Path=$environment.DataDir;Rights='Modify';Protected=$true})) {

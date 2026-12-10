@@ -40,7 +40,9 @@ backup: create a manager backup before `Upgrade`.
   each root to a protected Administrators/SYSTEM DACL owned by Administrators;
   (3) walk every entry without following reparse points (re-checked before
   each enumeration; icacls per entry with `/L`, never `/T`), removing stale
-  explicit ACEs and moving stale ownership to Administrators; (4) grant the
+  explicit ACEs and moving stale ownership to Administrators (under Program
+  Files only Administrators/SYSTEM may own an entry or hold an explicit ACE,
+  including for the current account); (4) grant the
   current account on the root only (RX on Program Files, Modify on data),
   reaching children by inheritance. With no process of either account running
   and the root locked first, the walk cannot be raced by an unprivileged
@@ -69,7 +71,9 @@ backup: create a manager backup before `Upgrade`.
   local Administrators), `Environment`, runnable executable and version,
   protected ACLs (service account RX without write/delete on Program Files and
   the executable, Modify on data, no other principals or deny rules), updater
-  and probe identities when installed, pending updater journal, leftover
+  and probe identities when installed, every entry under Program Files owned
+  by Administrators/SYSTEM with no other explicit ACE (except the account's
+  root RX grant), pending updater journal, leftover
   `.install-next` staging, Running state and `/healthz`. Exits 1 on any FAIL; a
   stopped service is a failure. Nested group or domain-policy privilege is not
   evaluated.

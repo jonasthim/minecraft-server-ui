@@ -276,6 +276,20 @@ try {
  Assert-True ((Invoke-Verb '05b-check-after-rollback' 'pwsh' @('-Action','Check')) -eq 0) 'Check failed after rollback.'
  Add-Step 'failed upgrade rolls back to v2' 'pass'
 
+ $stage = 'program files ownership and explicit ACEs'
+ Assert-True ((Get-Content -LiteralPath (Join-Path $OutputDirectory '05b-check-after-rollback.txt') -Raw) -match 'PASS Program Files tree') 'Check did not verify the Program Files tree.'
+ $rollbackFile = $exe + '.install-previous'
+ & icacls.exe $rollbackFile '/grant' ('*' + $sid + ':R') | Out-Null
+ Assert-True ($LASTEXITCODE -eq 0) 'Fixture explicit ACE failed.'
+ Assert-True ((Invoke-Verb '05c-check-explicit-ace' 'pwsh' @('-Action','Check')) -eq 1) 'Check passed with an explicit service-account ACE under Program Files.'
+ & icacls.exe $rollbackFile '/reset' | Out-Null
+ & icacls.exe $rollbackFile '/setowner' ('*' + $sid) | Out-Null
+ Assert-True ($LASTEXITCODE -eq 0) 'Fixture owner change failed.'
+ Assert-True ((Invoke-Verb '05d-check-account-owner' 'pwsh' @('-Action','Check')) -eq 1) 'Check passed with a service-account owner under Program Files.'
+ & icacls.exe $rollbackFile '/setowner' '*S-1-5-32-544' | Out-Null
+ Assert-True ((Invoke-Verb '05e-check-restored' 'pwsh' @('-Action','Check')) -eq 0) 'Check failed after restoring Program Files ownership.'
+ Add-Step 'check rejects service-account owner/explicit ACE under Program Files' 'pass'
+
  $stage = 'recover missing executable'
  Wait-ServiceStopped MinecraftUI
  Remove-FileWithRetry $exe
@@ -319,6 +333,12 @@ try {
   Assert-True ($sidB -in $sids) "Account B holds no ACE on $path."
  }
  $violations = @(Get-TreeSidViolations $data $sid) + @(Get-TreeSidViolations $target $sid)
+ # Under Program Files account B may appear only as the inherited root grant.
+ foreach ($entry in @(Get-ChildItem -LiteralPath $target -Force)) {
+  $acl = Get-Acl -LiteralPath $entry.FullName
+  Assert-True ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -in @('S-1-5-18','S-1-5-32-544')) "Non-admin owner on $($entry.FullName) after Recover."
+  foreach ($rule in $acl.Access) { if (-not $rule.IsInherited) { Assert-True ($rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -in @('S-1-5-18','S-1-5-32-544')) "Explicit non-admin ACE on $($entry.FullName) after Recover." } }
+ }
  $violations | Set-Content (Join-Path $OutputDirectory '07e-account-a-residue.txt')
  Assert-True ($violations.Count -eq 0) ('Account A still owns or holds ACEs in the tree: ' + $violations.Count + ' entries.')
  $after = @($sentinel,(Join-Path $sentinel 'inner\keep.txt')) | ForEach-Object { (Get-Acl -LiteralPath $_).Sddl }
