@@ -886,5 +886,19 @@ class LinuxGamePaths(unittest.TestCase):
         self.assertEqual(target.stat().st_mode & 0o7777, 0o777)
 
 
+class ThreadDumpFilter(unittest.TestCase):
+    def test_only_names_states_and_frames_are_kept(self):
+        self.assertTrue(game.THREAD_HEADER.match('"Server thread" #42 prio=5 os_prio=0 cpu=1.00ms tid=0x1 nid=0x2 waiting on condition'))
+        self.assertTrue(game.THREAD_STATE.match('   java.lang.Thread.State: WAITING (parking)'))
+        self.assertTrue(game.THREAD_FRAME.match('\tat java.lang.Object.wait0(java.base@21.0.9/Native Method)'))
+        self.assertTrue(game.THREAD_FRAME.match('\t- parking to wait for  <0x00000000c1a2b3c4> (a java.util.concurrent.locks.ReentrantLock$NonfairSync)'))
+        for line in ['-Dpassword=hunter2', 'Full thread dump OpenJDK', 'JNI global refs: 12', 'rcon.password=secret']:
+            self.assertIsNone(game.THREAD_HEADER.match(line) or game.THREAD_STATE.match(line) or game.THREAD_FRAME.match(line), line)
+
+    def test_watch_is_windows_only(self):
+        if os.name != "nt":
+            self.assertIsNone(game.stall_watch({"pid": 2, "start_identity": "x"}, 21))
+
+
 if __name__ == "__main__":
     unittest.main()

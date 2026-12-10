@@ -1031,6 +1031,75 @@ def console_save_evidence(api, cursor, minecraft_version):
     return off, on
 
 
+THREAD_HEADER = re.compile(r'^"([^"\r\n]{1,120})" .*$')
+THREAD_STATE = re.compile(r"^\s+java\.lang\.Thread\.State: [A-Z_]{1,32}(?: \(.{1,80}\))?$")
+THREAD_FRAME = re.compile(r"^\s+(?:at [\w$.<>/@-]{1,200}\([\w$.:@/ -]{0,160}\)|- (?:waiting|parking|locked) .{1,160})$")
+
+
+def windows_thread_dump(pid, java_major):
+    """Failure-only diagnostic: dump the stalled JVM's threads as SYSTEM.
+
+    The service-owned JVM runs as LocalSystem, so the runner's own JDK jcmd
+    attaches through a one-shot SYSTEM scheduled task. Only thread names,
+    states and stack frames are printed (bounded); no arguments or env."""
+    home = os.environ.get("JAVA_HOME_%d_X64" % java_major)
+    if not home or not (Path(home) / "bin" / "jcmd.exe").is_file():
+        print("THREADS unavailable no_matching_jdk", file=sys.stderr, flush=True)
+        return
+    with tempfile.TemporaryDirectory(prefix="minecraft-game-threads-") as scratch:
+        out = Path(scratch) / "threads.txt"
+        script = Path(scratch) / "dump.cmd"
+        script.write_text('@"%s" %d Thread.print -l > "%s" 2>&1\r\n' % (Path(home) / "bin" / "jcmd.exe", pid, out))
+        name = "GameAcceptanceThreadDump"
+        ps = ("$a = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c \"%s\"';"
+              "Register-ScheduledTask -TaskName %s -Action $a -User 'NT AUTHORITY\\SYSTEM' -RunLevel Highest -Force | Out-Null;"
+              "Start-ScheduledTask -TaskName %s;"
+              "for ($i = 0; $i -lt 60 -and (Get-ScheduledTask -TaskName %s).State -ne 'Ready'; $i++) { Start-Sleep -Milliseconds 500 };"
+              "Unregister-ScheduledTask -TaskName %s -Confirm:$false") % (script, name, name, name, name)
+        subprocess.run(["pwsh", "-NoProfile", "-Command", ps], capture_output=True, timeout=60)
+        try:
+            lines = out.read_text(errors="replace").splitlines()
+        except OSError:
+            print("THREADS unavailable no_output", file=sys.stderr, flush=True)
+            return
+    printed = 0
+    frames = 0
+    for line in lines:
+        if printed >= 600:
+            break
+        if THREAD_HEADER.match(line):
+            frames = 0
+            print("THREADS " + THREAD_HEADER.match(line).group(0)[:200], file=sys.stderr)
+        elif THREAD_STATE.match(line) or (THREAD_FRAME.match(line) and frames < 14):
+            frames += 1
+            print("THREADS " + line.rstrip()[:220], file=sys.stderr)
+        else:
+            continue
+        printed += 1
+    print("THREADS end lines=%d" % printed, file=sys.stderr, flush=True)
+
+
+def stall_watch(identity, java_major, after=40):
+    """On Windows, dump JVM threads if a deliberate stop is still pending."""
+    if os.name != "nt":
+        return None
+    done = threading.Event()
+    def watch():
+        if done.wait(after):
+            return
+        try:
+            if native_identity()["start_identity"] != identity["start_identity"]:
+                return
+        except Exception:
+            return
+        try:
+            windows_thread_dump(identity["pid"], java_major)
+        except Exception as error:
+            print("THREADS failed " + type(error).__name__, file=sys.stderr, flush=True)
+    threading.Thread(target=watch, daemon=True).start()
+    return done
+
+
 def wait_game(api):
     until = time.monotonic() + 180
     while time.monotonic() < until:
@@ -1162,7 +1231,12 @@ def execute(output, report, tuple_config):
         phase("manager_restart")
         api.lifecycle("autostart", enabled=True)
         before = native_identity()
-        control("restart")
+        watch = stall_watch(before, tuple_config.java_major)
+        try:
+            control("restart")
+        finally:
+            if watch:
+                watch.set()
         ready()
         require(api.request("/api/v1/auth/me")["user"]["id"] == setup["user"]["id"], "restart_session_lost")
         wait_game(api)
@@ -1175,7 +1249,12 @@ def execute(output, report, tuple_config):
         disconnect()
         report["manager_restart"] = {"linux_identity_preserved": os.name != "nt", "windows_autostart_new_identity": os.name == "nt", "restored_marker_preserved": tuple_config.client}
         phase("deliberate_stop_no_restart")
-        api.lifecycle("stop", emergency=True, confirmation=INSTANCE)
+        watch = stall_watch(after, tuple_config.java_major)
+        try:
+            api.lifecycle("stop", emergency=True, confirmation=INSTANCE)
+        finally:
+            if watch:
+                watch.set()
         # Scheduler's first crash retry would occur inside this observation.
         until = time.monotonic() + 65
         while time.monotonic() < until:
