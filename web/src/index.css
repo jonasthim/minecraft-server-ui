@@ -1,45 +1,128 @@
-html, body, #root { min-height: 100%; margin: 0; }
-html { scroll-padding-top: 80px; }
-body { min-width: 320px; }
-:root {
-  --app-sidebar: #253b32;
-  --app-canvas: #f3f5f1;
-  --app-ink: #223029;
-  --app-edge: #d8dfd5;
+/* Global styles: the "Ashlands" design system shared with Valheim Server UI
+   (valheim-server-ui docs/DESIGN.md). Tokens come from theme.ts via the
+   Mantine CSS variables resolver. Minecraft-specific layout classes follow. */
+
+@font-face {
+  font-family: 'Geist';
+  src: url('/fonts/Geist-Variable.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
 }
-:root[data-mantine-color-scheme='dark'] {
-  --app-canvas: #202722;
-  --app-ink: #edf3ed;
-  --app-edge: #46544a;
+
+@font-face {
+  font-family: 'Geist Mono';
+  src: url('/fonts/GeistMono-Variable.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
 }
-body { background: var(--app-canvas); color: var(--app-ink); }
-.mantine-AppShell-header { border-bottom: 3px solid #795438; }
-.mantine-AppShell-main { background: var(--app-canvas); }
-.mantine-AppShell-navbar { background: var(--app-sidebar); color: #eef3ee; border-right: 1px solid #405449; }
-.app-navigation .mantine-NavLink-root { border-radius: 4px; min-height: 44px; }
-.app-navigation .mantine-NavLink-root[data-active] { background: #356c45; box-shadow: inset 3px 0 #b8d7bd; }
-.app-navigation .mantine-NavLink-root:hover { background: #324e40; }
-.app-navigation .mantine-NavLink-label { white-space: normal; line-height: 1.4; }
-.app-signout { color: #eef3ee; }
-.app-signout:hover { background: #324e40; }
-.app-content { max-width: 1280px; margin-inline: auto; min-width: 0; }
+
+/* --- Base --- */
+html, body, #root { height: 100%; }
+body {
+  background-color: var(--mantine-color-body);
+  color: var(--mantine-color-text);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+::selection { background: var(--vh-accent-soft); }
+code:not([class]) { font-family: var(--mantine-font-family-monospace); font-size: 0.92em; }
+.mono { font-family: var(--mantine-font-family-monospace); }
+.mantine-Title-root { font-variant-numeric: tabular-nums; }
+
+/* --- Focus (WCAG 2.4.7 / 2.4.11): one ember ring everywhere; inputs use their own border + soft ring. --- */
+:focus-visible { outline: 2px solid var(--vh-ember); outline-offset: 2px; }
+.mantine-Input-input:focus-visible { outline: none; }
+
+/* Plain links (Text component={Link}) inherit text colour; Mantine Anchor
+   keeps its own. WCAG 1.4.3/1.4.1: --vh-frost text fails 4.5:1 against the
+   parchment and card surfaces it sits on in both schemes (axe color-contrast
+   / link-in-text-block), and no shade in the frost tuple clears 4.5:1 on
+   every surface an Anchor can appear on. Inherit the surrounding ink colour
+   (already ≥4.7:1 everywhere, see docs/DESIGN.md) and distinguish links by a
+   permanent underline instead of colour alone. */
+/* :where() keeps this at zero specificity: a plain `<a>` (Text
+   component={Link}) with no other colour rule still inherits, but it no
+   longer outranks a Button/ActionIcon/Badge rendered as `component={Link}` —
+   those set their own `color` (e.g. autoContrast's computed --button-color)
+   on the same `<a>`, and a bare `a:not(.class)` selector has higher
+   specificity than their single-class rule (axe color-contrast: this was
+   silently overriding autoContrast on every button-as-link). */
+a:where(:not(.mantine-Anchor-root)) { color: inherit; }
+a:not(.mantine-Anchor-root):hover { text-decoration: none; }
+.mantine-Anchor-root {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.mantine-Anchor-root:hover { color: var(--vh-ember-text); }
+
+/* Scrollbars: thin and quiet. */
+* { scrollbar-width: thin; scrollbar-color: var(--vh-border-strong) transparent; }
+*::-webkit-scrollbar { width: 8px; height: 8px; }
+*::-webkit-scrollbar-thumb { background: var(--vh-border-strong); border-radius: 8px; }
+
+/* --- Surfaces: borders carry structure; no card shadows. --- */
+.mantine-Paper-root, .mantine-Card-root { background-color: var(--vh-surface); border-color: var(--vh-border); }
+
+/* --- Controls: 32px default, 28px xs (Mantine's sm/xs are 36/30). --- */
+.mantine-Button-root { --button-height-sm: 32px; --button-height-xs: 28px; --button-padding-x-sm: 12px; --button-padding-x-xs: 10px; }
+.mantine-Input-wrapper { --input-height-sm: 32px; --input-height-xs: 28px; }
+.mantine-ActionIcon-root { --ai-size-input-sm: 32px; --ai-size-input-xs: 28px; }
+
+.mantine-Input-input { background-color: var(--vh-surface-2); border-color: var(--vh-border-strong); transition: border-color 120ms ease, box-shadow 120ms ease; }
+.mantine-Input-input:focus, .mantine-Input-input:focus-within { border-color: var(--vh-ember); box-shadow: 0 0 0 2px var(--vh-accent-soft); }
+
+.mantine-Table-table { --table-border-color: var(--vh-border); }
+.mantine-Table-th { font-size: 12px; font-weight: 500; color: var(--vh-text-soft); }
+.mantine-Table-thead .mantine-Table-th { padding-top: 7px; padding-bottom: 7px; }
+
+/* Tabs as an underline with an ember indicator. */
+.mantine-Tabs-list { border-bottom-color: var(--vh-border); }
+.mantine-Tabs-tab { font-weight: 500; color: var(--vh-text-soft); }
+.mantine-Tabs-tab[data-active] { color: var(--mantine-color-text); }
+
+.mantine-Modal-content, .mantine-Drawer-content { background-color: var(--vh-surface); border: 1px solid var(--vh-border); }
+.mantine-Popover-dropdown, .mantine-Menu-dropdown, .mantine-Combobox-dropdown { background-color: var(--vh-surface); border: 1px solid var(--vh-border); box-shadow: var(--mantine-shadow-md); }
+.mantine-Notification-root { background-color: var(--vh-surface); border-color: var(--vh-border); }
+
+.vh-eyebrow { font-size: 12px; font-weight: 500; letter-spacing: 0; text-transform: none; color: var(--vh-text-soft); }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* --- Minecraft Server UI layout --- */
+html { scroll-padding-top: 64px; }
+body { min-width: 320px; margin: 0; }
+/* Legacy aliases used by components and charts. */
+:root { --app-canvas: var(--vh-bg); --app-ink: var(--vh-text); --app-edge: var(--vh-border); --app-chart: var(--vh-ember); }
+.app-content { max-width: 1320px; margin-inline: auto; min-width: 0; }
 .app-content > *, .mantine-Paper-root, .mantine-Stack-root { min-width: 0; }
-.mantine-Paper-root[data-with-border] { border-color: var(--app-edge); }
-.mantine-Button-root { max-width: 100%; }
-.app-wrap-label { height: auto; min-height: 36px; padding-block: 8px; }
-.app-wrap-label .mantine-Button-label { white-space: normal; overflow-wrap: anywhere; text-align: left; }
-.mantine-Alert-message { overflow-wrap: anywhere; }
-:focus-visible { outline: 3px solid light-dark(#356c45, #92c29c); outline-offset: 3px; }
-.app-navigation :focus-visible { outline-color: #d0e7cf; }
 .app-content:focus { outline: none; }
-.app-skip-link { position: fixed; top: 8px; left: 8px; transform: translateY(-200%); z-index: 1000; background: var(--mantine-color-body); color: var(--app-ink); padding: 10px 16px; border: 2px solid #356c45; border-radius: 4px; }
-.app-skip-link:focus { transform: translateY(0); }
-.app-block-mark { display: block; width: 34px; height: 34px; flex-shrink: 0; }
+.mantine-Button-root { max-width: 100%; }
+.mantine-Alert-message { overflow-wrap: anywhere; }
+.mantine-Title-root[data-order='2'] { font-size: 20px; letter-spacing: -0.01em; }
+.app-wrap-label { height: auto; min-height: 32px; padding-block: 6px; }
+.app-wrap-label .mantine-Button-label { white-space: normal; overflow-wrap: anywhere; text-align: left; }
+.app-block-mark { display: block; width: 22px; height: 22px; flex-shrink: 0; }
+.app-instance-header { border-top: 3px solid var(--vh-ember); }
 .app-instance-navigation { gap: 8px; }
 .app-instance-navigation .mantine-Button-root { flex-grow: 1; }
+.app-section-navigation { display: flex; gap: 2px; flex-wrap: wrap; border-top: 1px solid var(--vh-border); padding-top: 10px; }
+.app-section-navigation a { position: relative; color: var(--vh-text-soft); text-decoration: none; padding: 6px 10px; border-radius: 6px; font-size: 13px; font-weight: 500; }
+.app-section-navigation a:hover { background: var(--vh-surface-2); color: var(--vh-text); }
+.app-section-navigation a[aria-current='page'] { background: var(--vh-surface-2); color: var(--vh-text); box-shadow: inset 0 -2px 0 var(--vh-ember); }
+.app-lifecycle-access > summary { cursor: pointer; padding: 10px 12px; font-weight: 600; font-size: 14px; border: 1px solid var(--vh-border); border-radius: 8px; background: var(--vh-surface); }
+.app-lifecycle-access[open] > summary { margin-bottom: 8px; }
+.app-metric-chart { display: block; width: 100%; height: auto; min-width: 0; }
 @media (max-width: 47.99em) {
-  .mantine-AppShell-main { --app-shell-padding: 16px; }
-  .app-brand-name { font-size: 16px; }
   .app-server-summary { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
   .app-server-summary > .mantine-Stack-root { grid-column: 1 / -1; }
   .app-server-summary > .mantine-Badge-root { justify-self: start; }
@@ -48,25 +131,19 @@ body { background: var(--app-canvas); color: var(--app-ink); }
   .app-instance-navigation .mantine-Button-label { white-space: normal; overflow-wrap: anywhere; text-align: center; }
   .mantine-Badge-root { max-width: 100%; height: auto; min-height: 20px; }
   .mantine-Badge-label { white-space: normal; overflow-wrap: anywhere; }
-}
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { scroll-behavior: auto !important; animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
-}
-:root[data-mantine-color-scheme='light'] { --mantine-color-dimmed: #5c6b60; }
-:root[data-mantine-color-scheme='dark'] { --mantine-color-dimmed: #b3bfb5; }
-:root { --app-chart: #356c45; }
-:root[data-mantine-color-scheme='dark'] { --app-chart: #92c29c; }
-.app-instance-header { border-top: 4px solid #795438; }
-.app-section-navigation { display: flex; gap: 4px; flex-wrap: wrap; border-top: 1px solid var(--app-edge); padding-top: 12px; }
-.app-section-navigation a { color: var(--app-ink); text-decoration: none; padding: 9px 12px; border-radius: 4px; font-size: 14px; }
-.app-section-navigation a:hover { background: light-dark(#e0e9dc, #324e40); }
-.app-section-navigation a[aria-current='page'] { background: #356c45; color: #fff; }
-.app-lifecycle-access > summary { cursor: pointer; padding: 12px; font-weight: 600; border: 1px solid var(--app-edge); border-radius: 4px; }
-.app-lifecycle-access[open] > summary { margin-bottom: 8px; }
-.app-metric-chart { display: block; width: 100%; height: auto; min-width: 0; }
-.app-navigation .mantine-InputWrapper-label { color: #eef3ee; }
-@media (max-width: 47.99em) {
-  .app-brand-name { max-width: 150px; line-height: 1.2; }
   .app-section-navigation { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .app-section-navigation a { min-height: 44px; box-sizing: border-box; display: flex; align-items: center; overflow-wrap: anywhere; }
 }
+@media (min-width: 48em) { .app-mobile-brand { display: none !important; } }
+/* Accent "light" variant reads as a quiet neutral control: the accent stays
+   reserved for the one filled primary action per view (DESIGN.md rule).
+   Doubled :root outranks Mantine's per-scheme variable blocks. */
+:root:root[data-mantine-color-scheme] {
+  --mantine-color-ember-light: var(--vh-surface-2);
+  --mantine-color-ember-light-hover: var(--vh-border);
+  --mantine-color-ember-light-color: var(--vh-text);
+  --mantine-color-orange-light: var(--vh-surface-2);
+  --mantine-color-orange-light-hover: var(--vh-border);
+  --mantine-color-orange-light-color: var(--vh-text);
+}
+.mantine-Button-root[data-variant='light'] { border: 1px solid var(--vh-border-strong); }
