@@ -170,6 +170,70 @@ function Install-ExecutableFile([string]$Source, [string]$Destination) {
  Move-Item -LiteralPath $staging -Destination $Destination -Force
  if ((Get-Sha256 $Destination) -ne $expected) { throw "Replaced $Destination failed verification." }
 }
+function Get-SidOf($Identity) {
+ try { return $Identity.Translate([Security.Principal.SecurityIdentifier]).Value } catch { return [string]$Identity }
+}
+# Visit the root and every entry below it without following reparse points.
+# Each directory's attribute is re-read immediately before it is enumerated.
+# Reparse entries are passed to $OnLink (never enumerated or modified through);
+# everything else to $OnEntry. Returns nothing.
+function Invoke-TreeNoFollow([string]$Root, [scriptblock]$OnEntry, [scriptblock]$OnLink) {
+ $stack = New-Object 'System.Collections.Generic.Stack[string]'
+ $stack.Push([IO.Path]::GetFullPath($Root))
+ while ($stack.Count -gt 0) {
+  $dir = $stack.Pop()
+  $attributes = [IO.File]::GetAttributes($dir)
+  if ($attributes -band [IO.FileAttributes]::ReparsePoint) { & $OnLink $dir $true; continue }
+  & $OnEntry $dir $true
+  foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($dir)) {
+   $attributes = [IO.File]::GetAttributes($entry)
+   $isDir = ($attributes -band [IO.FileAttributes]::Directory) -ne 0
+   if ($attributes -band [IO.FileAttributes]::ReparsePoint) { & $OnLink $entry $isDir }
+   elseif ($isDir) { $stack.Push($entry) }
+   else { & $OnEntry $entry $false }
+  }
+ }
+}
+# Remove explicit ACEs of every SID outside $Allowed and move ownership held by
+# such a SID to $OwnerSid, on every entry of the tree, without following links.
+# icacls runs per entry with /L (act on the entry itself) and without /T, so it
+# can never traverse a junction. Returns the number of links left untouched.
+function Repair-TreeAccess([string]$Root, [string[]]$Allowed, [string]$OwnerSid) {
+ $script:repairLinks = 0
+ $script:repairAllowed = $Allowed
+ $script:repairOwner = $OwnerSid
+ Invoke-TreeNoFollow $Root {
+  param($Path, $IsDir)
+  $acl = $null
+  try { $acl = Get-Acl -LiteralPath $Path } catch {}
+  if (-not $acl) {
+   # Unreadable DACL: take ownership first (icacls enables the privilege).
+   & icacls.exe $Path '/setowner' ('*' + $script:repairOwner) '/C' '/L' | Out-Null
+   if ($LASTEXITCODE -ne 0) { throw "Could not take ownership of $Path." }
+   $acl = Get-Acl -LiteralPath $Path
+  }
+  $owner = $null
+  try { $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value } catch {}
+  if ($owner -notin $script:repairAllowed) {
+   & icacls.exe $Path '/setowner' ('*' + $script:repairOwner) '/C' '/L' | Out-Null
+   if ($LASTEXITCODE -ne 0) { throw "Could not reset ownership of $Path." }
+  }
+  $stale = @()
+  foreach ($rule in $acl.Access) {
+   if ($rule.IsInherited) { continue }
+   $sid = Get-SidOf $rule.IdentityReference
+   if ($sid -notin $script:repairAllowed -and $sid -match '^S-1-[0-9-]+\z' -and $sid -notin $stale) { $stale += $sid }
+  }
+  foreach ($sid in $stale) {
+   & icacls.exe $Path '/remove' ('*' + $sid) '/C' '/L' | Out-Null
+   if ($LASTEXITCODE -ne 0) { throw "Could not remove stale ACE $sid from $Path." }
+  }
+ } {
+  param($Path, $IsDir)
+  $script:repairLinks++
+ }
+ return $script:repairLinks
+}
 function Set-InstallAcls([string]$AccountName, [string]$Data) {
  # Remove inherited access to private state; administrators retain ownership for
  # recovery. The service account can modify only data, never the executable.
@@ -177,62 +241,76 @@ function Set-InstallAcls([string]$AccountName, [string]$Data) {
  if ($LASTEXITCODE -ne 0) { throw 'Executable ACL configuration failed.' }
  & icacls.exe $Data '/inheritance:r' '/grant:r' 'BUILTIN\Administrators:(OI)(CI)F' 'NT AUTHORITY\SYSTEM:(OI)(CI)F' ($AccountName + ':(OI)(CI)M')
  if ($LASTEXITCODE -ne 0) { throw 'Data ACL configuration failed.' }
- # /grant:r adds the current account but keeps explicit ACEs of any earlier
- # service account (Recover/reinstall with a different credential). Remove
- # every explicit ACE whose SID is not Administrators, SYSTEM or this account.
+ # /grant:r adds the current account but keeps explicit ACEs and ownership of
+ # any earlier service account (Recover/reinstall with a different credential),
+ # including on children it created. Revoke them across both trees. Data
+ # entries the old account owned pass to the current account, which the
+ # manager's private-directory checks expect; executables to Administrators.
  $accountSid = ([Security.Principal.NTAccount]::new($AccountName)).Translate([Security.Principal.SecurityIdentifier]).Value
  $allowed = @('S-1-5-18','S-1-5-32-544',$accountSid)
+ $null = Repair-TreeAccess $target @('S-1-5-18','S-1-5-32-544') 'S-1-5-32-544'
+ $links = Repair-TreeAccess $Data $allowed $accountSid
+ if ($links -gt 0) { Write-Output "WARN $links junction/symbolic link(s) in $Data were not followed or modified; review them." }
  foreach ($path in @($target,$Data)) {
-  $stale = @()
   foreach ($rule in (Get-Acl -LiteralPath $path).Access) {
-   if ($rule.IsInherited) { continue }
-   try { $sid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { $sid = [string]$rule.IdentityReference }
-   if ($sid -notin $allowed -and $sid -match '^S-1-[0-9-]+\z' -and $sid -notin $stale) { $stale += $sid }
-  }
-  foreach ($sid in $stale) {
-   & icacls.exe $path '/remove' ('*' + $sid) | Out-Null
-   if ($LASTEXITCODE -ne 0) { throw "Could not remove stale ACE $sid from $path." }
-  }
-  foreach ($rule in (Get-Acl -LiteralPath $path).Access) {
-   try { $sid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { $sid = [string]$rule.IdentityReference }
-   if ($sid -notin $allowed) { throw "Unexpected principal $($rule.IdentityReference) remains on $path." }
+   if ((Get-SidOf $rule.IdentityReference) -notin $allowed) { throw "Unexpected principal $($rule.IdentityReference) remains on $path." }
   }
  }
 }
+# Before an administrator deletes a tree the service account could write:
+# lock the root to Administrators/SYSTEM, then strip every other principal's
+# explicit ACEs and ownership below it. The caller has already stopped the
+# services and terminated the account's processes.
+function Lock-TreeToAdministrators([string]$Root) {
+ & icacls.exe $Root '/inheritance:r' '/grant:r' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '/L' | Out-Null
+ if ($LASTEXITCODE -ne 0) { throw "Could not lock $Root to Administrators." }
+ $null = Repair-TreeAccess $Root @('S-1-5-18','S-1-5-32-544') 'S-1-5-32-544'
+}
 # Delete a directory tree without ever following a junction, symbolic link or
 # other reparse point: links are removed as links, then plain entries
-# bottom-up. The service account can plant links inside its data directory.
+# bottom-up. Returns the number of links removed.
 function Remove-TreeNoFollow([string]$Root) {
  $rootItem = Get-Item -LiteralPath $Root -Force
  if ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$Root is itself a reparse point; refusing to delete through it." }
- $links = 0
- $stack = New-Object 'System.Collections.Generic.Stack[string]'
- $directories = New-Object 'System.Collections.Generic.List[string]'
- $stack.Push($rootItem.FullName)
- while ($stack.Count -gt 0) {
-  $dir = $stack.Pop()
-  $directories.Add($dir)
-  foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($dir)) {
-   $attributes = [IO.File]::GetAttributes($entry)
-   $isDir = ($attributes -band [IO.FileAttributes]::Directory) -ne 0
-   if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
-    # Removes only the link itself; never enumerates the target.
-    if ($isDir) { [IO.Directory]::Delete($entry,$false) } else { [IO.File]::Delete($entry) }
-    $links++
-   } elseif ($isDir) {
-    $stack.Push($entry)
-   } else {
-    if ($attributes -band [IO.FileAttributes]::ReadOnly) { [IO.File]::SetAttributes($entry, ($attributes -band (-bnot [IO.FileAttributes]::ReadOnly))) }
-    [IO.File]::Delete($entry)
-   }
+ $script:removeLinks = 0
+ $script:removeDirs = New-Object 'System.Collections.Generic.List[string]'
+ Invoke-TreeNoFollow $rootItem.FullName {
+  param($Path, $IsDir)
+  if ($IsDir) { $script:removeDirs.Add($Path); return }
+  $attributes = [IO.File]::GetAttributes($Path)
+  if ($attributes -band [IO.FileAttributes]::ReadOnly) { [IO.File]::SetAttributes($Path, ($attributes -band (-bnot [IO.FileAttributes]::ReadOnly))) }
+  [IO.File]::Delete($Path)
+ } {
+  param($Path, $IsDir)
+  # Removes only the link itself; never enumerates the target.
+  if ($IsDir) { [IO.Directory]::Delete($Path,$false) } else { [IO.File]::Delete($Path) }
+  $script:removeLinks++
+ }
+ for ($i = $script:removeDirs.Count - 1; $i -ge 0; $i--) {
+  $dir = $script:removeDirs[$i]
+  $attributes = [IO.File]::GetAttributes($dir)
+  if ($attributes -band [IO.FileAttributes]::ReparsePoint) { [IO.Directory]::Delete($dir,$false); $script:removeLinks++; continue }
+  if ($attributes -band [IO.FileAttributes]::ReadOnly) { [IO.File]::SetAttributes($dir, ($attributes -band (-bnot [IO.FileAttributes]::ReadOnly))) }
+  [IO.Directory]::Delete($dir,$false)
+ }
+ return $script:removeLinks
+}
+# Terminate every process owned by one of $Sids (bounded; returns survivors).
+function Stop-ProcessesOwnedBy([string[]]$Sids) {
+ if (-not $Sids -or $Sids.Count -eq 0) { return 0 }
+ foreach ($process in @(Get-CimInstance Win32_Process)) {
+  try { $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid -ErrorAction Stop } catch { continue }
+  if ($owner.ReturnValue -eq 0 -and $owner.Sid -in $Sids) {
+   try { Stop-Process -Id $process.ProcessId -Force -ErrorAction Stop } catch {}
   }
  }
- for ($i = $directories.Count - 1; $i -ge 0; $i--) {
-  $attributes = [IO.File]::GetAttributes($directories[$i])
-  if ($attributes -band [IO.FileAttributes]::ReadOnly) { [IO.File]::SetAttributes($directories[$i], ($attributes -band (-bnot [IO.FileAttributes]::ReadOnly))) }
-  [IO.Directory]::Delete($directories[$i],$false)
+ Start-Sleep -Seconds 2
+ $left = 0
+ foreach ($process in @(Get-CimInstance Win32_Process)) {
+  try { $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid -ErrorAction Stop } catch { continue }
+  if ($owner.ReturnValue -eq 0 -and $owner.Sid -in $Sids) { $left++ }
  }
- return $links
+ return $left
 }
 function Test-UnprivilegedAccountName([string]$Name) {
  return ($Name -notmatch '^(LocalSystem|NT AUTHORITY\\SYSTEM|Administrator)$')
@@ -498,9 +576,28 @@ function Invoke-Uninstall {
   $looksManaged = ($full -ieq $canonicalData) -or (Test-Path -LiteralPath (Join-Path $full 'manager.db')) -or -not (Test-Path -LiteralPath $full)
   if ($full.Length -le 3 -or $full -ieq $env:SystemRoot -or $full -ieq $target -or -not $looksManaged) { throw "Refusing to delete ${full}: not the canonical data directory and no manager.db present. Nothing was changed." }
  }
+ # Every non-administrator principal that can write the data tree: the service
+ # accounts from SCM plus any explicit SID on the data root.
+ $accountSids = @()
+ foreach ($name in @($serviceName,$probeService)) {
+  $svc = Get-CimInstance Win32_Service -Filter "Name='$name'"
+  if ($svc) { $resolved = Resolve-AccountSid $svc.StartName; if ($resolved) { $accountSids += $resolved } }
+ }
+ if ($RemoveData -and (Test-Path -LiteralPath $data)) {
+  foreach ($rule in (Get-Acl -LiteralPath $data).Access) { $accountSids += (Get-SidOf $rule.IdentityReference) }
+ }
+ # Never the invoking administrator or any direct member of Administrators.
+ $protectedSids = @([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+ try { $protectedSids += @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | ForEach-Object { if ($_.SID) { $_.SID.Value } }) } catch {}
+ $accountSids = @($accountSids | Where-Object { $_ -match '^S-1-5-21-' -and $_ -notin $protectedSids } | Select-Object -Unique)
  $problems = @()
  foreach ($name in @($serviceName,$probeService,$updaterService)) {
   try { Stop-ManagedService $name } catch { $problems += $_.Exception.Message }
+ }
+ if ($RemoveData -and $problems.Count -eq 0) {
+  # No process of the account may run while the tree is taken away from it.
+  $left = Stop-ProcessesOwnedBy $accountSids
+  if ($left -gt 0) { $problems += "$left process(es) of the service account are still running" }
  }
  if (-not (Wait-InstalledProcessesExit 120)) { $problems += 'installed manager/launcher processes are still running' }
  if ($problems.Count -gt 0) {
@@ -519,6 +616,7 @@ function Invoke-Uninstall {
   foreach ($path in @($data,$updaterState)) {
    if (Test-Path -LiteralPath $path) {
     try {
+     Lock-TreeToAdministrators $path
      $links = Remove-TreeNoFollow $path
      Write-Output ("Removed data $path." + $(if ($links -gt 0) { " Removed $links junction/symbolic link(s) as links without following them." }))
     }

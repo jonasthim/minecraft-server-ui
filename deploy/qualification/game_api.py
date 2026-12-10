@@ -1058,7 +1058,11 @@ def run_as_system(scratch, command):
           "Start-ScheduledTask -TaskName %s; Start-Sleep -Milliseconds 500;"
           "for ($i = 0; $i -lt 60 -and (Get-ScheduledTask -TaskName %s).State -ne 'Ready'; $i++) { Start-Sleep -Milliseconds 500 };"
           "Unregister-ScheduledTask -TaskName %s -Confirm:$false") % (script, name, name, name, name)
-    subprocess.run(["pwsh", "-NoProfile", "-Command", ps], capture_output=True, timeout=60)
+    try:
+        # Cold pwsh plus task registration can exceed a minute on busy runners.
+        subprocess.run(["pwsh", "-NoProfile", "-Command", ps], capture_output=True, timeout=180)
+    except subprocess.TimeoutExpired as error:
+        raise Failure("system_task_timeout") from error
 
 
 def crash_game(identity):
@@ -1387,6 +1391,12 @@ def main():
     except Exception as error:
         report["failure"] = {"code": error.code, **error.evidence} if isinstance(error, Failure) else {"code": "unexpected_" + type(error).__name__}
         print("FAIL game acceptance phase=" + report["phase"] + " code=" + report["failure"]["code"], file=sys.stderr)
+        if os.name == "nt":
+            try:
+                from manager_api import manager_log_summary
+                manager_log_summary()
+            except Exception as summary_error:  # diagnostics must not mask the failure
+                print("MANAGERLOG unavailable " + type(summary_error).__name__, file=sys.stderr)
     finally:
         output.joinpath("game-summary.json").write_text(json.dumps(report, indent=2))
     return 0 if report["passed"] else 1

@@ -34,9 +34,12 @@ backup: create a manager backup before `Upgrade`.
 
 - `Install -Binary <exe> -Credential (Get-Credential) [-DataDir] [-UpdaterBinary]`:
   first install, unchanged. Refuses when the `MinecraftUI` service exists.
-  Install and Recover remove explicit ACEs of any other principal (for example
-  an earlier service account) from the Program Files and data directory roots,
-  leaving only Administrators, SYSTEM and the current account.
+  Install and Recover revoke any other principal (for example an earlier
+  service account) across both trees: explicit ACEs are removed and ownership
+  moves to the current account (data) or Administrators (Program Files), on
+  every entry, leaving only Administrators, SYSTEM and the current account.
+  The walk never follows junctions or symbolic links (icacls runs per entry
+  with `/L`, never `/T`); links in the data tree are reported, not modified.
 - `Upgrade -Binary <exe> [-UpdaterBinary <exe>]`: before touching anything,
   requires the installed service with the installer command line, a valid
   service `Environment`, no pending native self-update journal
@@ -70,9 +73,13 @@ backup: create a manager backup before `Upgrade`.
   `C:\ProgramData\MinecraftUIUpdate` are kept and listed unless both switches
   are given; `-RemoveData` alone is refused without changes, and only the
   canonical data path or a directory containing `manager.db` is deleted.
-  Deletion walks the tree without following reparse points: junctions and
-  symbolic links (which the service account could plant in its data) are
-  removed as links, never recursed into.
+  Before deleting, it stops the services, terminates remaining processes of
+  the service account SIDs (never the invoking or Administrators-member SIDs),
+  locks each root to Administrators/SYSTEM and strips every other principal's
+  explicit ACEs and ownership below it, so no unprivileged account can swap
+  entries during the delete. Deletion then walks the tree without following
+  reparse points (re-checking each directory right before enumerating it):
+  junctions and symbolic links are removed as links, never recursed into.
   Idempotent; partial outcomes are listed and exit 1.
 - `Recover [-Binary <exe>] [-Credential (Get-Credential)]`: no-op when the
   manager is running and healthy. Otherwise stops the service, replaces a
@@ -89,8 +96,10 @@ non-PE upgrade refused with the manager PID unchanged, upgrade to v0.0.2
 (version asserted from the executable and the service log
 `native service starting` record), upgrade to a fixture that answers `version`
 then exits 1 (rollback to v0.0.2 asserted), Recover after deleting the
-executable, Recover after deleting the service using a second account
-(first account's ACEs asserted gone), idempotent Recover, Uninstall
+executable, Recover after deleting the service using a second account (no entry
+of the tree may still be owned by or grant the first account, including a
+fixture file it owned; a junction to an outside sentinel must leave the
+sentinel's ACL unchanged), idempotent Recover, Uninstall
 keeping data (twice), reinstall onto kept data, Uninstall -RemoveData under
 Windows PowerShell 5.1 with a planted junction and file symlink pointing at an
 outside sentinel (sentinel must survive), and an

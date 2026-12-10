@@ -138,6 +138,25 @@ function Get-ManagerPid {
 function Get-AclSids([string]$Path) {
  return @((Get-Acl -LiteralPath $Path).Access | ForEach-Object { try { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { [string]$_.IdentityReference } })
 }
+# Entries (never following links) owned by $Sid or carrying an ACE for $Sid.
+function Get-TreeSidViolations([string]$Root, [string]$Sid) {
+ $found = @()
+ $stack = New-Object 'System.Collections.Generic.Stack[string]'
+ $stack.Push($Root)
+ while ($stack.Count -gt 0) {
+  $dir = $stack.Pop()
+  $entries = @($dir) + @([IO.Directory]::EnumerateFileSystemEntries($dir))
+  foreach ($entry in $entries) {
+   $attributes = [IO.File]::GetAttributes($entry)
+   if ($attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+   if ($entry -ne $dir -and ($attributes -band [IO.FileAttributes]::Directory)) { $stack.Push($entry); continue }
+   $acl = Get-Acl -LiteralPath $entry
+   if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq $Sid) { $found += ('owner ' + $entry) }
+   foreach ($rule in $acl.Access) { if ($rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -eq $Sid) { $found += ('ace ' + $entry); break } }
+  }
+ }
+ return $found
+}
 function New-ServiceAccount([string]$Name) {
  $randomBytes = [byte[]]::new(36)
  [Security.Cryptography.RandomNumberGenerator]::Fill($randomBytes)
@@ -271,6 +290,22 @@ try {
  & sc.exe delete MinecraftUI | Out-Null
  for ($i = 0; $i -lt 15 -and -not (Test-ServiceAbsent MinecraftUI); $i++) { Start-Sleep -Seconds 2 }
  Assert-True (Test-ServiceAbsent MinecraftUI) 'Fixture could not delete the service.'
+ # Entries account A owns or holds explicit ACEs on, as the manager would
+ # create them, plus a junction to an outside sentinel that also grants A.
+ Assert-True ((Get-Acl -LiteralPath (Join-Path $data 'manager.db')).GetOwner([Security.Principal.SecurityIdentifier]).Value -eq $sid) 'Fixture expected manager.db to be owned by account A.'
+ New-Item -ItemType Directory -Path (Join-Path $data 'nested\a-dir') -Force | Out-Null
+ Set-Content -LiteralPath (Join-Path $data 'nested\a-dir\a-owned.txt') -Value 'a'
+ foreach ($path in @((Join-Path $data 'nested\a-dir'),(Join-Path $data 'nested\a-dir\a-owned.txt'))) {
+  & icacls.exe $path '/grant' ('*' + $sid + ':F') | Out-Null; Assert-True ($LASTEXITCODE -eq 0) 'Fixture ACE grant failed.'
+  & icacls.exe $path '/setowner' ('*' + $sid) | Out-Null; Assert-True ($LASTEXITCODE -eq 0) 'Fixture owner change failed.'
+ }
+ New-Item -ItemType Directory -Path (Join-Path $sentinel 'inner') -Force | Out-Null
+ Set-Content -LiteralPath (Join-Path $sentinel 'inner\keep.txt') -Value 'sentinel'
+ Set-Content -LiteralPath (Join-Path $sentinel 'keep-file.txt') -Value 'sentinel'
+ & icacls.exe $sentinel '/grant' ('*' + $sid + ':(OI)(CI)F') | Out-Null
+ & icacls.exe (Join-Path $sentinel 'inner\keep.txt') '/setowner' ('*' + $sid) | Out-Null
+ $sentinelSddl = @($sentinel,(Join-Path $sentinel 'inner\keep.txt')) | ForEach-Object { (Get-Acl -LiteralPath $_).Sddl }
+ New-Item -ItemType Junction -Path (Join-Path $data 'nested\planted-junction') -Target $sentinel | Out-Null
  Assert-True ((Invoke-Verb '07-recover-no-credential' 'pwsh' @('-Action','Recover')) -ne 0) 'Recover recreated a service without a credential.'
  Assert-True ((Invoke-CredentialVerb '07b-recover-service' @{Action='Recover';Credential=$credentialB}) -eq 0) 'Recover of missing service with account B failed.'
  Assert-True (Test-Healthy) 'Not healthy after service recovery.'
@@ -283,6 +318,11 @@ try {
   Assert-True ($sid -notin $sids) "Previous account A still holds an ACE on $path after Recover with account B."
   Assert-True ($sidB -in $sids) "Account B holds no ACE on $path."
  }
+ $violations = @(Get-TreeSidViolations $data $sid) + @(Get-TreeSidViolations $target $sid)
+ $violations | Set-Content (Join-Path $OutputDirectory '07e-account-a-residue.txt')
+ Assert-True ($violations.Count -eq 0) ('Account A still owns or holds ACEs in the tree: ' + $violations.Count + ' entries.')
+ $after = @($sentinel,(Join-Path $sentinel 'inner\keep.txt')) | ForEach-Object { (Get-Acl -LiteralPath $_).Sddl }
+ Assert-True (($after -join '|') -ceq ($sentinelSddl -join '|')) 'Revocation followed the planted junction and changed the outside sentinel.'
  Assert-True ((Invoke-Verb '07d-check-account-b' 'pwsh' @('-Action','Check')) -eq 0) 'Check failed after credential change.'
  Assert-True ((Invoke-Verb '07c-recover-idempotent' 'pwsh' @('-Action','Recover')) -eq 0) 'Recover on a healthy install failed.'
  Assert-True ((Get-Content -LiteralPath (Join-Path $OutputDirectory '07c-recover-idempotent.txt') -Raw) -match 'Nothing to recover') 'Idempotent Recover did not report a no-op.'
@@ -307,16 +347,16 @@ try {
  foreach ($path in @($target,$exe,$data)) { Assert-True ($sidB -notin (Get-AclSids $path)) "Account B still holds an ACE on $path after reinstall as account A." }
  # A junction and a file symlink planted in the data directory must be
  # removed as links; the outside sentinel must survive (Windows PowerShell 5.1).
- New-Item -ItemType Directory -Path (Join-Path $sentinel 'inner') -Force | Out-Null
- Set-Content -LiteralPath (Join-Path $sentinel 'inner\keep.txt') -Value 'sentinel'
- Set-Content -LiteralPath (Join-Path $sentinel 'keep-file.txt') -Value 'sentinel'
- New-Item -ItemType Directory -Path (Join-Path $data 'nested') -Force | Out-Null
- New-Item -ItemType Junction -Path (Join-Path $data 'nested\planted-junction') -Target $sentinel | Out-Null
+ Assert-True ((Get-Item -LiteralPath (Join-Path $data 'nested\planted-junction') -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) 'Planted junction missing before RemoveData.'
+ $violationsB = @(Get-TreeSidViolations $data $sidB)
+ Assert-True ($violationsB.Count -eq 0) 'Account B still owns or holds ACEs after reinstall as account A.'
  New-Item -ItemType SymbolicLink -Path (Join-Path $data 'planted-file-link.txt') -Target (Join-Path $sentinel 'keep-file.txt') | Out-Null
  Assert-True ((Invoke-Verb '09c-uninstall-removedata' 'powershell' @('-Action','Uninstall','-RemoveData','-ConfirmRemoveData')) -eq 0) 'Uninstall -RemoveData failed.'
  foreach ($name in $services) { Assert-True (Test-ServiceAbsent $name) "Service $name remains after Uninstall -RemoveData." }
  Assert-True (-not (Test-Path -LiteralPath $target) -and -not (Test-Path -LiteralPath $data)) 'Files remain after Uninstall -RemoveData.'
  Assert-True ((Test-Path -LiteralPath (Join-Path $sentinel 'inner\keep.txt')) -and (Test-Path -LiteralPath (Join-Path $sentinel 'keep-file.txt'))) 'Uninstall -RemoveData followed a planted link and deleted the outside sentinel.'
+ $after = @($sentinel,(Join-Path $sentinel 'inner\keep.txt')) | ForEach-Object { (Get-Acl -LiteralPath $_).Sddl }
+ Assert-True (($after -join '|') -ceq ($sentinelSddl -join '|')) 'Uninstall takeover followed the planted junction and changed the outside sentinel ACL.'
  Assert-True ((Get-Content -LiteralPath (Join-Path $OutputDirectory '09c-uninstall-removedata.txt') -Raw) -match 'Removed 2 junction/symbolic link') 'Uninstall did not report the planted links.'
  Add-Step 'uninstall -RemoveData removes planted junction/symlink as links; sentinel survives' 'pass'
  Add-Step 'reinstall on kept data, then uninstall -RemoveData' 'pass'
@@ -372,3 +412,4 @@ try {
  } | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $OutputDirectory 'summary.json')
 }
 if ($failed) { exit 1 }
+exit 0
