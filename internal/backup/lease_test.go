@@ -49,7 +49,7 @@ func TestLeaseAlwaysReleasesBeforeReturning(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			start := time.Now()
-			err := captureLease(ctx, f, f, domain.ProcessIdentity{InstanceID: "alpha"}, "lease", time.Minute, journal, func(ctx context.Context) error {
+			err := captureLease(ctx, f, f, domain.ProcessIdentity{InstanceID: "alpha"}, "lease", time.Minute, journal, nil, func(ctx context.Context) error {
 				f.steps = append(f.steps, "copy")
 				if fail == "cancel" {
 					cancel()
@@ -80,7 +80,7 @@ func TestLeaseAlwaysReleasesBeforeReturning(t *testing.T) {
 }
 func TestLeaseRejectsExtendedDeadline(t *testing.T) {
 	f := &leaseFixture{}
-	if err := captureLease(context.Background(), f, f, domain.ProcessIdentity{}, "lease", 6*time.Minute, func(context.Context, string, time.Time) error { return nil }, func(context.Context) error { return nil }); err == nil {
+	if err := captureLease(context.Background(), f, f, domain.ProcessIdentity{}, "lease", 6*time.Minute, func(context.Context, string, time.Time) error { return nil }, nil, func(context.Context) error { return nil }); err == nil {
 		t.Fatal("accepted extended lease")
 	}
 	if len(f.steps) != 0 {
@@ -90,7 +90,7 @@ func TestLeaseRejectsExtendedDeadline(t *testing.T) {
 
 func TestLeaseDoesNotArmWithoutDurableJournal(t *testing.T) {
 	f := &leaseFixture{}
-	err := captureLease(t.Context(), f, f, domain.ProcessIdentity{}, "lease", time.Minute, func(context.Context, string, time.Time) error { return errors.New("journal unavailable") }, func(context.Context) error { t.Fatal("copied before durable journal"); return nil })
+	err := captureLease(t.Context(), f, f, domain.ProcessIdentity{}, "lease", time.Minute, func(context.Context, string, time.Time) error { return errors.New("journal unavailable") }, nil, func(context.Context) error { t.Fatal("copied before durable journal"); return nil })
 	if err == nil || len(f.steps) != 0 {
 		t.Fatalf("armed without journal: %v %v", f.steps, err)
 	}
@@ -103,7 +103,7 @@ func TestLeasePanicStillAttemptsSaveOn(t *testing.T) {
 				t.Fatal("panic hidden")
 			}
 		}()
-		_ = captureLease(t.Context(), f, f, domain.ProcessIdentity{}, "lease", time.Minute, func(context.Context, string, time.Time) error { return nil }, func(context.Context) error { panic("interrupted") })
+		_ = captureLease(t.Context(), f, f, domain.ProcessIdentity{}, "lease", time.Minute, func(context.Context, string, time.Time) error { return nil }, nil, func(context.Context) error { panic("interrupted") })
 	}()
 	if !f.cleanupLive || f.steps[len(f.steps)-1] != "save-on" {
 		t.Fatalf("panic skipped saving recovery: %v", f.steps)

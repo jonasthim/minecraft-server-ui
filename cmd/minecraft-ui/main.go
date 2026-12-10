@@ -533,7 +533,17 @@ func reconcileStartup(ctx context.Context, queue *jobs.Service, native startupNa
 		return domain.E(domain.CodeUnavailable, "backup startup recovery is unavailable")
 	}
 	if err := backups.ReconcileLeases(ctx); err != nil {
-		return fmt.Errorf("backup saving recovery: %w", err)
+		// A possibly-live JVM with an unverified save lease blocks only its own
+		// instance (backup CheckReady refuses its mutations, the launcher
+		// watchdog reissues save-on at lease expiry). Database, corruption or
+		// write failures still fail the whole startup.
+		blocked, isolated := backup.IsolatedLeaseBlock(err)
+		if !isolated || ctx.Err() != nil {
+			return fmt.Errorf("backup saving recovery: %w", err)
+		}
+		for _, id := range blocked {
+			log.Error("save lease unresolved on a possibly running JVM; instance stays blocked until its JVM stops or the manager restarts", "instance_id", id, "code", domain.CodeUnavailable)
+		}
 	}
 	if err := backups.ReconcileRestores(ctx); err != nil {
 		return fmt.Errorf("backup restore recovery: %w", err)

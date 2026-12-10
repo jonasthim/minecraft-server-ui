@@ -14,6 +14,11 @@ func (s *Service) CheckReady(ctx context.Context, id string) error {
 	if domain.ValidateInstanceID(id) != nil {
 		return errCorrupt
 	}
+	// A lease whose exact leased JVM is provably dead or replaced has nothing
+	// left to re-enable; clear it so a crashed backup never blocks restart.
+	if err := s.settleInstanceLeases(ctx, id); err != nil {
+		return err
+	}
 	var blocked bool
 	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM backup_leases WHERE instance_id=? AND state IN ('armed','unresolved')) OR EXISTS(SELECT 1 FROM backup_restores WHERE instance_id=? AND state!='complete')`, id, id).Scan(&blocked); err != nil {
 		return err

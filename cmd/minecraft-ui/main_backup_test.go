@@ -41,7 +41,10 @@ func (s startupBackupStub) ReconcileRestores(ctx context.Context) error {
 	return nil
 }
 func TestStartupBackupOrderingAndFailuresRetainQueuedWork(t *testing.T) {
-	for _, failure := range []string{"", "leases", "restores"} {
+	// "isolated": a possibly-live JVM keeps an unresolved lease; only that
+	// instance stays blocked and the manager still starts. "joined": the same
+	// block combined with any other lease failure still fails startup.
+	for _, failure := range []string{"", "leases", "restores", "isolated", "joined"} {
 		t.Run(failure, func(t *testing.T) {
 			database, err := db.OpenMemory(t.Context())
 			if err != nil {
@@ -76,6 +79,12 @@ func TestStartupBackupOrderingAndFailuresRetainQueuedWork(t *testing.T) {
 						t.Fatal("work dispatched before saving/restore recovery")
 					}
 					steps = append(steps, name)
+					if name == "leases" && failure == "isolated" {
+						return &backup.UnresolvedLeasesError{Instances: []string{"alpha"}}
+					}
+					if name == "leases" && failure == "joined" {
+						return errors.Join(errors.New("lease write failed"), &backup.UnresolvedLeasesError{Instances: []string{"alpha"}})
+					}
 					if failure == name {
 						return errors.New("injected recovery failure")
 					}
@@ -87,7 +96,7 @@ func TestStartupBackupOrderingAndFailuresRetainQueuedWork(t *testing.T) {
 			worlds := world.New(database, instances, paths, queue)
 			log := slog.New(slog.NewTextHandler(io.Discard, nil))
 			err = reconcileStartup(t.Context(), queue, native, instances, operations, worlds, backups, startupContentStub{}, startupContentStub{}, startupContentStub{}, startupContentStub{}, guard, log, true)
-			if failure != "" {
+			if failure != "" && failure != "isolated" {
 				if err == nil {
 					t.Fatal("failed backup recovery admitted startup")
 				}
@@ -102,7 +111,7 @@ func TestStartupBackupOrderingAndFailuresRetainQueuedWork(t *testing.T) {
 					t.Fatal("failed recovery dispatched retained work")
 				default:
 				}
-				if failure == "leases" && len(steps) != 1 {
+				if (failure == "leases" || failure == "joined") && len(steps) != 1 {
 					t.Fatal("restore recovery followed failed leases")
 				}
 			} else {

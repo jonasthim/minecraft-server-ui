@@ -281,7 +281,11 @@ func (s *Service) CreateForJob(ctx context.Context, e *jobs.Execution, kind doma
 					}
 					return err
 				}
-				return captureLease(ctx, s.native, backupSession{session}, identity, leaseID, OnlineSaveLease, journal, copy)
+				gone := func(ctx context.Context) string {
+					state, _ := s.leaseProcessGone(ctx, identity)
+					return state
+				}
+				return captureLease(ctx, s.native, backupSession{session}, identity, leaseID, OnlineSaveLease, journal, gone, copy)
 			}, &result, e.Phase, true)
 		})
 	} else {
@@ -361,6 +365,9 @@ const PrivateContents = "Full archives include local mod/plugin configuration an
 func (s *Service) capture(ctx context.Context, id, job string, actor domain.User, kind domain.BackupKind, trigger domain.BackupTrigger, capture func(context.Context, func(context.Context) error) error, result *domain.Backup, phase func(context.Context, string, int) error, online bool) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
+	if err = s.settleInstanceLeases(ctx, id); err != nil {
+		return err
+	}
 	var outstanding bool
 	if err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM backup_leases WHERE instance_id=? AND state IN ('armed','unresolved'))`, id).Scan(&outstanding); err != nil {
 		return err

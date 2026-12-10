@@ -21,7 +21,10 @@ type saveSession interface {
 // captureLease records the exact immutable deadline before any save-off attempt.
 // The independent launcher watchdog remains responsible after manager death.
 // A failed arm may have delivered save-off, so release is attempted on that path.
-func captureLease(ctx context.Context, native leaseArmer, session saveSession, identity domain.ProcessIdentity, id string, duration time.Duration, journal func(context.Context, string, time.Time) error, copy func(context.Context) error) (err error) {
+// When release fails, gone inspects the exact leased JVM: only a proof that it
+// is dead or replaced ("dead"/"replaced") journals a terminal outcome; any
+// uncertainty journals "unresolved" so the instance stays blocked.
+func captureLease(ctx context.Context, native leaseArmer, session saveSession, identity domain.ProcessIdentity, id string, duration time.Duration, journal func(context.Context, string, time.Time) error, gone func(context.Context) string, copy func(context.Context) error) (err error) {
 	if duration <= 0 || duration > MaxSaveLease {
 		return domain.E(domain.CodeValidationFailed, "save lease must expire within five minutes")
 	}
@@ -42,6 +45,11 @@ func captureLease(ctx context.Context, native leaseArmer, session saveSession, i
 		state := "released"
 		if releaseErr != nil {
 			state = "unresolved"
+			if gone != nil {
+				if proven := gone(cleanup); proven == "dead" || proven == "replaced" {
+					state = proven
+				}
+			}
 		}
 		journalErr := journal(cleanup, state, expiry)
 		err = errors.Join(err, releaseErr, journalErr)
