@@ -75,9 +75,18 @@ func (s *Supervisor) platformSetAutostart(ctx context.Context, id string, enable
 // launcher lock to exit. An unreadable identity or control channel blocks startup
 // instead of creating a second JVM holding the same ports/world files.
 func (s *Supervisor) platformAutostart(ctx context.Context, specs map[string]domain.LaunchSpec) error {
+	// Each instance is independent: one that cannot be verified or started is
+	// reported and left stopped, and the others still start. The joined error
+	// lets the caller log the partial result without stopping the manager.
 	entries, err := os.ReadDir(filepath.Join(s.cfg.DataDir, "instances"))
 	if err != nil && !os.IsNotExist(err) {
 		return err
+	}
+	var failures []error
+	blocked := map[string]bool{}
+	fail := func(id string, e error) {
+		blocked[id] = true
+		failures = append(failures, fmt.Errorf("instance %s: %w", id, e))
 	}
 	for _, entry := range entries {
 		if !entry.IsDir() {
@@ -85,34 +94,46 @@ func (s *Supervisor) platformAutostart(ctx context.Context, specs map[string]dom
 		}
 		id := entry.Name()
 		if err = domain.ValidateInstanceID(id); err != nil {
-			return err
+			failures = append(failures, err)
+			continue
 		}
 		identity, e := s.identity(id)
 		if os.IsNotExist(e) {
 			continue
 		}
 		if e != nil {
-			return e
+			fail(id, e)
+			continue
 		}
 		alive, e := s.probe(ctx, identity)
 		if e != nil {
-			return e
+			fail(id, e)
+			continue
 		}
 		if alive {
 			if e = s.Stop(ctx, identity); e != nil {
-				return fmt.Errorf("prior JVM did not stop before autostart: %w", e)
+				fail(id, fmt.Errorf("prior JVM did not stop before autostart: %w", e))
+				continue
 			}
 		}
 		release, e := launcher.AcquireAdmission(s.cfg.DataDir, id)
 		if e != nil {
-			return fmt.Errorf("prior launcher still active: %w", e)
+			fail(id, fmt.Errorf("prior launcher still active: %w", e))
+			continue
 		}
 		release()
 	}
 	for _, id := range sortedIDs(specs) {
+		if blocked[id] {
+			continue
+		}
+		if e := ctx.Err(); e != nil {
+			return errors.Join(append(failures, e)...)
+		}
 		p, e := launcher.Paths(s.cfg.DataDir, id)
 		if e != nil {
-			return e
+			fail(id, e)
+			continue
 		}
 		var state struct {
 			Enabled bool `json:"enabled"`
@@ -122,15 +143,16 @@ func (s *Supervisor) platformAutostart(ctx context.Context, specs map[string]dom
 			continue
 		}
 		if e != nil {
-			return e
+			fail(id, e)
+			continue
 		}
 		if state.Enabled {
 			if _, e = s.Start(ctx, id, specs[id]); e != nil {
-				return e
+				fail(id, e)
 			}
 		}
 	}
-	return nil
+	return errors.Join(failures...)
 }
 func (s *Supervisor) platformShutdown(ctx context.Context) error {
 	s.mu.Lock()

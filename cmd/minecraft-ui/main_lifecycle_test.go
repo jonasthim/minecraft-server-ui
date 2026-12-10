@@ -25,10 +25,15 @@ import (
 type startupTestNative struct {
 	autostartCalls, starts, stops int
 	running                       bool
+	// launchErr fails the launching autostart pass (non-nil plans) only.
+	launchErr error
 }
 
-func (n *startupTestNative) Autostart(context.Context, map[string]domain.LaunchSpec) error {
+func (n *startupTestNative) Autostart(_ context.Context, plans map[string]domain.LaunchSpec) error {
 	n.autostartCalls++
+	if plans != nil {
+		return n.launchErr
+	}
 	return nil
 }
 func (n *startupTestNative) Start(context.Context, string, domain.LaunchSpec) (domain.ProcessIdentity, error) {

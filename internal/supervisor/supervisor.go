@@ -261,7 +261,7 @@ func (s *Supervisor) Start(ctx context.Context, id string, spec domain.LaunchSpe
 	}
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
-	timeout := time.NewTimer(15 * time.Second)
+	timeout := time.NewTimer(launcherPublishTimeout)
 	defer timeout.Stop()
 	for {
 		identity, e := s.identity(id)
@@ -281,6 +281,12 @@ func (s *Supervisor) Start(ctx context.Context, id string, spec domain.LaunchSpe
 		}
 	}
 }
+
+// launcherPublishTimeout bounds launcher spawn, JVM creation and the first
+// /status answer. Busy Windows hosts (antivirus scanning a fresh launcher and
+// JVM during service start) exceeded the former 15 s in qualification.
+var launcherPublishTimeout = 60 * time.Second
+
 func (s *Supervisor) identity(id string) (domain.ProcessIdentity, error) {
 	p, err := launcher.Paths(s.cfg.DataDir, id)
 	if err != nil {

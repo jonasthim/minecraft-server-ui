@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"time"
 
@@ -325,6 +326,8 @@ func (s *Service) startGuarded(ctx context.Context, e *jobs.Execution, guard Rec
 		return err
 	})
 	if err != nil {
+		// The job message stays generic; the cause goes to the operator log.
+		slog.WarnContext(ctx, "native start failed", "instance", instanceID, "error", err)
 		return s.startFailure(e, instanceID, "Native start failed; JVM state requires inspection.")
 	}
 	if err = e.Phase(ctx, "verifying_game_readiness", 65); err != nil {

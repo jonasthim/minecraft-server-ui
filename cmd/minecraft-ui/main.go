@@ -588,7 +588,12 @@ func reconcileStartup(ctx context.Context, queue *jobs.Service, native startupNa
 				return fmt.Errorf("validate autostart: %w", err)
 			}
 			if err := native.Autostart(ctx, plans); err != nil {
-				return fmt.Errorf("native autostart: %w", err)
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				// Failed instances stay stopped and visible; the manager must
+				// stay up so administrators can inspect and start them.
+				log.Error("native autostart incomplete; affected instances remain stopped", "error", err)
 			}
 			log.Info("startup native autostart complete", "instances", len(plans), "elapsed_ms", time.Since(started).Milliseconds())
 		}
