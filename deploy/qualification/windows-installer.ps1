@@ -134,22 +134,50 @@ function Get-ManagerPid {
  $service = Get-CimInstance Win32_Service -Filter "Name='MinecraftUI'"
  if ($service) { return [int]$service.ProcessId } else { return 0 }
 }
+# SIDs holding any ACE (explicit or inherited) on a path.
+function Get-AclSids([string]$Path) {
+ return @((Get-Acl -LiteralPath $Path).Access | ForEach-Object { try { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { [string]$_.IdentityReference } })
+}
+function New-ServiceAccount([string]$Name) {
+ $randomBytes = [byte[]]::new(36)
+ [Security.Cryptography.RandomNumberGenerator]::Fill($randomBytes)
+ $password = ConvertTo-SecureString ('aA1!' + [Convert]::ToBase64String($randomBytes)) -AsPlainText -Force
+ [Array]::Clear($randomBytes,0,$randomBytes.Length)
+ New-LocalUser -Name $Name -Password $password -AccountNeverExpires -PasswordNeverExpires -UserMayNotChangePassword | Out-Null
+ return [Management.Automation.PSCredential]::new($env:COMPUTERNAME + '\' + $Name,$password)
+}
 function Test-ServiceAbsent([string]$Name) {
  & sc.exe query $Name | Out-Null
  return ($LASTEXITCODE -eq 1060)
 }
 function Wait-ServiceStopped([string]$Name) {
- $service = Get-Service -Name $Name -ErrorAction SilentlyContinue
- if (-not $service) { return }
- try {
-  if ($service.Status -ne 'Stopped') { Stop-Service -Name $Name -Force -NoWait; $service.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(180)) }
- } finally { $service.Dispose() }
+ if (-not (Get-Service -Name $Name -ErrorAction SilentlyContinue)) { return }
+ & sc.exe stop $Name | Out-Null
+ $clock = [Diagnostics.Stopwatch]::StartNew()
+ while ($clock.Elapsed.TotalSeconds -lt 180) {
+  $service = Get-CimInstance Win32_Service -Filter "Name='$Name'"
+  $running = @(Get-CimInstance Win32_Process -Filter "Name='minecraft-ui.exe'" | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($target + '\',[StringComparison]::OrdinalIgnoreCase) })
+  if ($service.State -eq 'Stopped' -and $running.Count -eq 0) { return }
+  Start-Sleep -Seconds 1
+ }
+ throw "Service $Name and its processes did not stop."
+}
+function Remove-FileWithRetry([string]$Path) {
+ for ($i = 0; $i -lt 15; $i++) {
+  try { Remove-Item -LiteralPath $Path -Force -ErrorAction Stop; return } catch { Start-Sleep -Seconds 2 }
+ }
+ Remove-Item -LiteralPath $Path -Force
 }
 
 $account = 'mcu' + [Guid]::NewGuid().ToString('N').Substring(0,12)
+$accountB = 'mcu' + [Guid]::NewGuid().ToString('N').Substring(0,12)
 $sid = $null
+$sidB = $null
 $accountCreated = $false
+$accountBCreated = $false
 $rightGranted = $false
+$rightBGranted = $false
+$sentinel = Join-Path $env:RUNNER_TEMP 'installer-junction-sentinel'
 $failed = $false
 $stage = 'pure helpers'
 try {
@@ -175,16 +203,17 @@ try {
  $hash | ConvertTo-Json | Set-Content (Join-Path $OutputDirectory 'input-sha256.json')
 
  $stage = 'account'
- $randomBytes = [byte[]]::new(36)
- [Security.Cryptography.RandomNumberGenerator]::Fill($randomBytes)
- $secret = ConvertTo-SecureString ('aA1!' + [Convert]::ToBase64String($randomBytes)) -AsPlainText -Force
- [Array]::Clear($randomBytes,0,$randomBytes.Length)
- New-LocalUser -Name $account -Password $secret -AccountNeverExpires -PasswordNeverExpires -UserMayNotChangePassword | Out-Null
+ $credential = New-ServiceAccount $account
  $accountCreated = $true
  $sid = (Get-LocalUser -Name $account).SID.Value
- $credential = [Management.Automation.PSCredential]::new($env:COMPUTERNAME + '\' + $account,$secret)
  [InstallerLogonRight]::Set($sid,$true)
  $rightGranted = $true
+ # Second account: Recover with a changed credential must revoke the first.
+ $credentialB = New-ServiceAccount $accountB
+ $accountBCreated = $true
+ $sidB = (Get-LocalUser -Name $accountB).SID.Value
+ [InstallerLogonRight]::Set($sidB,$true)
+ $rightBGranted = $true
 
  $stage = 'install v1'
  Assert-True ((Invoke-CredentialVerb '01-install' @{Binary=$BinaryV1;Credential=$credential}) -eq 0) 'Install failed.'
@@ -230,7 +259,7 @@ try {
 
  $stage = 'recover missing executable'
  Wait-ServiceStopped MinecraftUI
- Remove-Item -LiteralPath $exe -Force
+ Remove-FileWithRetry $exe
  Assert-True ((Invoke-Verb '06-check-broken' 'pwsh' @('-Action','Check')) -ne 0) 'Check passed with a missing executable.'
  Assert-True ((Invoke-Verb '06b-recover-exe' 'powershell' @('-Action','Recover')) -eq 0) 'Recover of missing executable failed.'
  Assert-True (Test-Healthy) 'Not healthy after executable recovery.'
@@ -243,15 +272,21 @@ try {
  for ($i = 0; $i -lt 15 -and -not (Test-ServiceAbsent MinecraftUI); $i++) { Start-Sleep -Seconds 2 }
  Assert-True (Test-ServiceAbsent MinecraftUI) 'Fixture could not delete the service.'
  Assert-True ((Invoke-Verb '07-recover-no-credential' 'pwsh' @('-Action','Recover')) -ne 0) 'Recover recreated a service without a credential.'
- Assert-True ((Invoke-CredentialVerb '07b-recover-service' @{Action='Recover';Credential=$credential}) -eq 0) 'Recover of missing service failed.'
+ Assert-True ((Invoke-CredentialVerb '07b-recover-service' @{Action='Recover';Credential=$credentialB}) -eq 0) 'Recover of missing service with account B failed.'
  Assert-True (Test-Healthy) 'Not healthy after service recovery.'
  $service = Get-CimInstance Win32_Service -Filter "Name='MinecraftUI'"
  $process = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $service.ProcessId)
  $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid
- Assert-True ($owner.ReturnValue -eq 0 -and $owner.Sid -eq $sid) 'Recovered service runs under a different account.'
+ Assert-True ($owner.ReturnValue -eq 0 -and $owner.Sid -eq $sidB) 'Recovered service does not run as account B.'
+ foreach ($path in @($target,$exe,$data)) {
+  $sids = Get-AclSids $path
+  Assert-True ($sid -notin $sids) "Previous account A still holds an ACE on $path after Recover with account B."
+  Assert-True ($sidB -in $sids) "Account B holds no ACE on $path."
+ }
+ Assert-True ((Invoke-Verb '07d-check-account-b' 'pwsh' @('-Action','Check')) -eq 0) 'Check failed after credential change.'
  Assert-True ((Invoke-Verb '07c-recover-idempotent' 'pwsh' @('-Action','Recover')) -eq 0) 'Recover on a healthy install failed.'
  Assert-True ((Get-Content -LiteralPath (Join-Path $OutputDirectory '07c-recover-idempotent.txt') -Raw) -match 'Nothing to recover') 'Idempotent Recover did not report a no-op.'
- Add-Step 'recover deleted service (+ idempotent rerun)' 'pass'
+ Add-Step 'recover deleted service with changed account B revokes A (+ idempotent rerun)' 'pass'
 
  $stage = 'uninstall keep data'
  Assert-True ((Invoke-Verb '08-uninstall-removedata-unconfirmed' 'pwsh' @('-Action','Uninstall','-RemoveData')) -ne 0) 'RemoveData without confirmation was accepted.'
@@ -269,9 +304,21 @@ try {
  Start-Service MinecraftUI
  Assert-True (Wait-Healthy) 'Reinstalled manager is not healthy on kept data.'
  Assert-True ((Invoke-Verb '09b-check' 'pwsh' @('-Action','Check')) -eq 0) 'Check failed after reinstall.'
- Assert-True ((Invoke-Verb '09c-uninstall-removedata' 'pwsh' @('-Action','Uninstall','-RemoveData','-ConfirmRemoveData')) -eq 0) 'Uninstall -RemoveData failed.'
+ foreach ($path in @($target,$exe,$data)) { Assert-True ($sidB -notin (Get-AclSids $path)) "Account B still holds an ACE on $path after reinstall as account A." }
+ # A junction and a file symlink planted in the data directory must be
+ # removed as links; the outside sentinel must survive (Windows PowerShell 5.1).
+ New-Item -ItemType Directory -Path (Join-Path $sentinel 'inner') -Force | Out-Null
+ Set-Content -LiteralPath (Join-Path $sentinel 'inner\keep.txt') -Value 'sentinel'
+ Set-Content -LiteralPath (Join-Path $sentinel 'keep-file.txt') -Value 'sentinel'
+ New-Item -ItemType Directory -Path (Join-Path $data 'nested') -Force | Out-Null
+ New-Item -ItemType Junction -Path (Join-Path $data 'nested\planted-junction') -Target $sentinel | Out-Null
+ New-Item -ItemType SymbolicLink -Path (Join-Path $data 'planted-file-link.txt') -Target (Join-Path $sentinel 'keep-file.txt') | Out-Null
+ Assert-True ((Invoke-Verb '09c-uninstall-removedata' 'powershell' @('-Action','Uninstall','-RemoveData','-ConfirmRemoveData')) -eq 0) 'Uninstall -RemoveData failed.'
  foreach ($name in $services) { Assert-True (Test-ServiceAbsent $name) "Service $name remains after Uninstall -RemoveData." }
  Assert-True (-not (Test-Path -LiteralPath $target) -and -not (Test-Path -LiteralPath $data)) 'Files remain after Uninstall -RemoveData.'
+ Assert-True ((Test-Path -LiteralPath (Join-Path $sentinel 'inner\keep.txt')) -and (Test-Path -LiteralPath (Join-Path $sentinel 'keep-file.txt'))) 'Uninstall -RemoveData followed a planted link and deleted the outside sentinel.'
+ Assert-True ((Get-Content -LiteralPath (Join-Path $OutputDirectory '09c-uninstall-removedata.txt') -Raw) -match 'Removed 2 junction/symbolic link') 'Uninstall did not report the planted links.'
+ Add-Step 'uninstall -RemoveData removes planted junction/symlink as links; sentinel survives' 'pass'
  Add-Step 'reinstall on kept data, then uninstall -RemoveData' 'pass'
 
  $stage = 'updater services lifecycle'
@@ -309,7 +356,10 @@ try {
  } catch { $failed = $true; Write-Output 'FAIL installed service/file cleanup' }
  try {
   if ($rightGranted) { [InstallerLogonRight]::Set($sid,$false) }
+  if ($rightBGranted) { [InstallerLogonRight]::Set($sidB,$false) }
   if ($accountCreated) { Remove-LocalUser -Name $account }
+  if ($accountBCreated) { Remove-LocalUser -Name $accountB }
+  if (Test-Path -LiteralPath $sentinel) { Remove-Item -LiteralPath $sentinel -Recurse -Force }
  } catch { $failed = $true; Write-Output 'FAIL ephemeral account/right cleanup' }
  $os = Get-CimInstance Win32_OperatingSystem
  [ordered]@{

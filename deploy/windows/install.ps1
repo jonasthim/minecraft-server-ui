@@ -177,6 +177,62 @@ function Set-InstallAcls([string]$AccountName, [string]$Data) {
  if ($LASTEXITCODE -ne 0) { throw 'Executable ACL configuration failed.' }
  & icacls.exe $Data '/inheritance:r' '/grant:r' 'BUILTIN\Administrators:(OI)(CI)F' 'NT AUTHORITY\SYSTEM:(OI)(CI)F' ($AccountName + ':(OI)(CI)M')
  if ($LASTEXITCODE -ne 0) { throw 'Data ACL configuration failed.' }
+ # /grant:r adds the current account but keeps explicit ACEs of any earlier
+ # service account (Recover/reinstall with a different credential). Remove
+ # every explicit ACE whose SID is not Administrators, SYSTEM or this account.
+ $accountSid = ([Security.Principal.NTAccount]::new($AccountName)).Translate([Security.Principal.SecurityIdentifier]).Value
+ $allowed = @('S-1-5-18','S-1-5-32-544',$accountSid)
+ foreach ($path in @($target,$Data)) {
+  $stale = @()
+  foreach ($rule in (Get-Acl -LiteralPath $path).Access) {
+   if ($rule.IsInherited) { continue }
+   try { $sid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { $sid = [string]$rule.IdentityReference }
+   if ($sid -notin $allowed -and $sid -match '^S-1-[0-9-]+\z' -and $sid -notin $stale) { $stale += $sid }
+  }
+  foreach ($sid in $stale) {
+   & icacls.exe $path '/remove' ('*' + $sid) | Out-Null
+   if ($LASTEXITCODE -ne 0) { throw "Could not remove stale ACE $sid from $path." }
+  }
+  foreach ($rule in (Get-Acl -LiteralPath $path).Access) {
+   try { $sid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { $sid = [string]$rule.IdentityReference }
+   if ($sid -notin $allowed) { throw "Unexpected principal $($rule.IdentityReference) remains on $path." }
+  }
+ }
+}
+# Delete a directory tree without ever following a junction, symbolic link or
+# other reparse point: links are removed as links, then plain entries
+# bottom-up. The service account can plant links inside its data directory.
+function Remove-TreeNoFollow([string]$Root) {
+ $rootItem = Get-Item -LiteralPath $Root -Force
+ if ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$Root is itself a reparse point; refusing to delete through it." }
+ $links = 0
+ $stack = New-Object 'System.Collections.Generic.Stack[string]'
+ $directories = New-Object 'System.Collections.Generic.List[string]'
+ $stack.Push($rootItem.FullName)
+ while ($stack.Count -gt 0) {
+  $dir = $stack.Pop()
+  $directories.Add($dir)
+  foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($dir)) {
+   $attributes = [IO.File]::GetAttributes($entry)
+   $isDir = ($attributes -band [IO.FileAttributes]::Directory) -ne 0
+   if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
+    # Removes only the link itself; never enumerates the target.
+    if ($isDir) { [IO.Directory]::Delete($entry,$false) } else { [IO.File]::Delete($entry) }
+    $links++
+   } elseif ($isDir) {
+    $stack.Push($entry)
+   } else {
+    if ($attributes -band [IO.FileAttributes]::ReadOnly) { [IO.File]::SetAttributes($entry, ($attributes -band (-bnot [IO.FileAttributes]::ReadOnly))) }
+    [IO.File]::Delete($entry)
+   }
+  }
+ }
+ for ($i = $directories.Count - 1; $i -ge 0; $i--) {
+  $attributes = [IO.File]::GetAttributes($directories[$i])
+  if ($attributes -band [IO.FileAttributes]::ReadOnly) { [IO.File]::SetAttributes($directories[$i], ($attributes -band (-bnot [IO.FileAttributes]::ReadOnly))) }
+  [IO.Directory]::Delete($directories[$i],$false)
+ }
+ return $links
 }
 function Test-UnprivilegedAccountName([string]$Name) {
  return ($Name -notmatch '^(LocalSystem|NT AUTHORITY\\SYSTEM|Administrator)$')
@@ -456,13 +512,16 @@ function Invoke-Uninstall {
   else { $problems += "service $name is marked for deletion but still registered (close open service consoles or reboot)" }
  }
  if (Test-Path -LiteralPath $target) {
-  try { Remove-Item -LiteralPath $target -Recurse -Force; Write-Output "Removed $target." }
+  try { $null = Remove-TreeNoFollow $target; Write-Output "Removed $target." }
   catch { $problems += "could not remove $target ($($_.Exception.GetType().Name))" }
  } else { Write-Output "$target was already absent." }
  if ($RemoveData) {
   foreach ($path in @($data,$updaterState)) {
    if (Test-Path -LiteralPath $path) {
-    try { Remove-Item -LiteralPath $path -Recurse -Force; Write-Output "Removed data $path." }
+    try {
+     $links = Remove-TreeNoFollow $path
+     Write-Output ("Removed data $path." + $(if ($links -gt 0) { " Removed $links junction/symbolic link(s) as links without following them." }))
+    }
     catch { $problems += "could not remove data $path ($($_.Exception.GetType().Name))" }
    }
   }
