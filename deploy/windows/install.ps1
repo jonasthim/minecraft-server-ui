@@ -234,36 +234,82 @@ function Repair-TreeAccess([string]$Root, [string[]]$Allowed, [string]$OwnerSid)
  }
  return $script:repairLinks
 }
+# SIDs that must never be terminated or stripped as a "service account": the
+# invoking administrator and direct members of local Administrators.
+function Get-ProtectedSids {
+ $sids = @([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+ try { $sids += @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | ForEach-Object { if ($_.SID) { $_.SID.Value } }) } catch {}
+ return $sids
+}
+# Step 2 of every repair: protected DACL holding only Administrators and
+# SYSTEM, owner Administrators, before any recursive walk.
+function Lock-RootToAdministrators([string]$Root) {
+ if ([IO.File]::GetAttributes($Root) -band [IO.FileAttributes]::ReparsePoint) { throw "$Root is a reparse point; refusing to change security through it." }
+ & icacls.exe $Root '/setowner' '*S-1-5-32-544' '/L' | Out-Null
+ if ($LASTEXITCODE -ne 0) { throw "Could not set Administrators ownership on $Root." }
+ & icacls.exe $Root '/inheritance:r' '/grant:r' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '/L' | Out-Null
+ if ($LASTEXITCODE -ne 0) { throw "Could not lock $Root to Administrators." }
+ $others = @()
+ foreach ($rule in (Get-Acl -LiteralPath $Root).Access) {
+  $sid = Get-SidOf $rule.IdentityReference
+  if ($sid -notin @('S-1-5-18','S-1-5-32-544') -and $sid -match '^S-1-[0-9-]+\z' -and $sid -notin $others) { $others += $sid }
+ }
+ foreach ($sid in $others) {
+  & icacls.exe $Root '/remove' ('*' + $sid) '/L' | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "Could not remove $sid from $Root." }
+ }
+}
+# Repair ordering, shared by Install, Recover and Uninstall -RemoveData:
+#  1. services stopped (caller) and every process of the old and new service
+#     account SIDs terminated;
+#  2. root locked to Administrators/SYSTEM (owner Administrators);
+#  3. per-entry walk that never follows reparse points (re-checked before each
+#     enumeration) removes stale explicit ACEs and stale ownership;
+#  4. only then the current account is granted on the root, reaching children
+#     through inheritance alone, never per entry.
+# With no process running as either account and the root locked first, no
+# unprivileged principal can modify or swap entries while the path-based
+# per-entry icacls (/L, never /T) runs, so a handle-based rewrite is not
+# needed. Out of scope: another administrator starting a process as the
+# account (for example a scheduled task) during the walk.
 function Set-InstallAcls([string]$AccountName, [string]$Data) {
- # Remove inherited access to private state; administrators retain ownership for
- # recovery. The service account can modify only data, never the executable.
- & icacls.exe $target '/inheritance:r' '/grant:r' 'BUILTIN\Administrators:(OI)(CI)F' 'NT AUTHORITY\SYSTEM:(OI)(CI)F' ($AccountName + ':(OI)(CI)RX')
- if ($LASTEXITCODE -ne 0) { throw 'Executable ACL configuration failed.' }
- & icacls.exe $Data '/inheritance:r' '/grant:r' 'BUILTIN\Administrators:(OI)(CI)F' 'NT AUTHORITY\SYSTEM:(OI)(CI)F' ($AccountName + ':(OI)(CI)M')
- if ($LASTEXITCODE -ne 0) { throw 'Data ACL configuration failed.' }
- # /grant:r adds the current account but keeps explicit ACEs and ownership of
- # any earlier service account (Recover/reinstall with a different credential),
- # including on children it created. Revoke them across both trees. Data
- # entries the old account owned pass to the current account, which the
- # manager's private-directory checks expect; executables to Administrators.
  $accountSid = ([Security.Principal.NTAccount]::new($AccountName)).Translate([Security.Principal.SecurityIdentifier]).Value
+ $protected = Get-ProtectedSids
+ if ($accountSid -in $protected) { throw 'The service account must not be the invoking user or a member of Administrators.' }
+ # 1. Old account SIDs: every non-administrator principal on either root.
+ $candidates = @($accountSid)
+ foreach ($root in @($target,$Data)) {
+  if (-not (Test-Path -LiteralPath $root)) { continue }
+  $acl = Get-Acl -LiteralPath $root
+  foreach ($rule in $acl.Access) { $candidates += (Get-SidOf $rule.IdentityReference) }
+  try { $candidates += $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value } catch {}
+ }
+ $candidates = @($candidates | Where-Object { $_ -match '^S-1-5-21-' -and $_ -notin $protected } | Select-Object -Unique)
+ Stop-ManagedService $probeService
+ $left = Stop-ProcessesOwnedBy $candidates
+ if ($left -gt 0) { throw "$left process(es) of the old or new service account are still running; refusing to change ACLs." }
  $allowed = @('S-1-5-18','S-1-5-32-544',$accountSid)
- $null = Repair-TreeAccess $target @('S-1-5-18','S-1-5-32-544') 'S-1-5-32-544'
- $links = Repair-TreeAccess $Data $allowed $accountSid
- if ($links -gt 0) { Write-Output "WARN $links junction/symbolic link(s) in $Data were not followed or modified; review them." }
- foreach ($path in @($target,$Data)) {
-  foreach ($rule in (Get-Acl -LiteralPath $path).Access) {
-   if ((Get-SidOf $rule.IdentityReference) -notin $allowed) { throw "Unexpected principal $($rule.IdentityReference) remains on $path." }
+ foreach ($pair in @(@($target,'RX'),@($Data,'M'))) {
+  $root = $pair[0]
+  Lock-RootToAdministrators $root
+  # 3. Stale owners pass to Administrators; the current account's own explicit
+  # ACEs (manager private directories) are kept.
+  $links = Repair-TreeAccess $root $allowed 'S-1-5-32-544'
+  if ($links -gt 0) { Write-Output "WARN $links junction/symbolic link(s) in $root were not followed or modified; review them." }
+  # 4. Inherited grant on the root only. The service account can modify only
+  # data, never the executable.
+  & icacls.exe $root '/grant:r' ('*' + $accountSid + ':(OI)(CI)' + $pair[1]) '/L' | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "Could not grant the service account on $root." }
+  foreach ($rule in (Get-Acl -LiteralPath $root).Access) {
+   if ((Get-SidOf $rule.IdentityReference) -notin $allowed) { throw "Unexpected principal $($rule.IdentityReference) remains on $root." }
   }
  }
 }
 # Before an administrator deletes a tree the service account could write:
-# lock the root to Administrators/SYSTEM, then strip every other principal's
-# explicit ACEs and ownership below it. The caller has already stopped the
-# services and terminated the account's processes.
+# the same steps 2-3 with no account re-granted. The caller has already
+# stopped the services and terminated the account's processes (step 1).
 function Lock-TreeToAdministrators([string]$Root) {
- & icacls.exe $Root '/inheritance:r' '/grant:r' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '/L' | Out-Null
- if ($LASTEXITCODE -ne 0) { throw "Could not lock $Root to Administrators." }
+ Lock-RootToAdministrators $Root
  $null = Repair-TreeAccess $Root @('S-1-5-18','S-1-5-32-544') 'S-1-5-32-544'
 }
 # Delete a directory tree without ever following a junction, symbolic link or
@@ -587,8 +633,7 @@ function Invoke-Uninstall {
   foreach ($rule in (Get-Acl -LiteralPath $data).Access) { $accountSids += (Get-SidOf $rule.IdentityReference) }
  }
  # Never the invoking administrator or any direct member of Administrators.
- $protectedSids = @([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
- try { $protectedSids += @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | ForEach-Object { if ($_.SID) { $_.SID.Value } }) } catch {}
+ $protectedSids = Get-ProtectedSids
  $accountSids = @($accountSids | Where-Object { $_ -match '^S-1-5-21-' -and $_ -notin $protectedSids } | Select-Object -Unique)
  $problems = @()
  foreach ($name in @($serviceName,$probeService,$updaterService)) {

@@ -35,11 +35,18 @@ backup: create a manager backup before `Upgrade`.
 - `Install -Binary <exe> -Credential (Get-Credential) [-DataDir] [-UpdaterBinary]`:
   first install, unchanged. Refuses when the `MinecraftUI` service exists.
   Install and Recover revoke any other principal (for example an earlier
-  service account) across both trees: explicit ACEs are removed and ownership
-  moves to the current account (data) or Administrators (Program Files), on
-  every entry, leaving only Administrators, SYSTEM and the current account.
-  The walk never follows junctions or symbolic links (icacls runs per entry
-  with `/L`, never `/T`); links in the data tree are reported, not modified.
+  service account) across both trees in a fixed order: (1) stop the probe and
+  terminate every process of the old and new service-account SIDs; (2) lock
+  each root to a protected Administrators/SYSTEM DACL owned by Administrators;
+  (3) walk every entry without following reparse points (re-checked before
+  each enumeration; icacls per entry with `/L`, never `/T`), removing stale
+  explicit ACEs and moving stale ownership to Administrators; (4) grant the
+  current account on the root only (RX on Program Files, Modify on data),
+  reaching children by inheritance. With no process of either account running
+  and the root locked first, the walk cannot be raced by an unprivileged
+  account. Links in the data tree are reported, not modified. If the account
+  changes while manager private maintenance directories exist, their explicit
+  ACL names the old account and the manager will refuse them until reviewed.
 - `Upgrade -Binary <exe> [-UpdaterBinary <exe>]`: before touching anything,
   requires the installed service with the installer command line, a valid
   service `Environment`, no pending native self-update journal

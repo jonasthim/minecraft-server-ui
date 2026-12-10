@@ -323,6 +323,9 @@ try {
  Assert-True ($violations.Count -eq 0) ('Account A still owns or holds ACEs in the tree: ' + $violations.Count + ' entries.')
  $after = @($sentinel,(Join-Path $sentinel 'inner\keep.txt')) | ForEach-Object { (Get-Acl -LiteralPath $_).Sddl }
  Assert-True (($after -join '|') -ceq ($sentinelSddl -join '|')) 'Revocation followed the planted junction and changed the outside sentinel.'
+ $junction = Get-Item -LiteralPath (Join-Path $data 'nested\planted-junction') -Force
+ Assert-True (($junction.Attributes -band [IO.FileAttributes]::ReparsePoint) -and ((@($junction.Target)[0]).TrimEnd('\') -ieq $sentinel.TrimEnd('\'))) 'Planted junction no longer points at the sentinel after Recover.'
+ Assert-True ((Test-Path -LiteralPath (Join-Path $sentinel 'inner\keep.txt')) -and (Test-Path -LiteralPath (Join-Path $sentinel 'keep-file.txt'))) 'Sentinel contents changed during Recover.'
  Assert-True ((Invoke-Verb '07d-check-account-b' 'pwsh' @('-Action','Check')) -eq 0) 'Check failed after credential change.'
  Assert-True ((Invoke-Verb '07c-recover-idempotent' 'pwsh' @('-Action','Recover')) -eq 0) 'Recover on a healthy install failed.'
  Assert-True ((Get-Content -LiteralPath (Join-Path $OutputDirectory '07c-recover-idempotent.txt') -Raw) -match 'Nothing to recover') 'Idempotent Recover did not report a no-op.'
