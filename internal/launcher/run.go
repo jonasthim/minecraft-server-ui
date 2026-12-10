@@ -41,7 +41,54 @@ type Exit struct {
 	Forced        bool                   `json:"forced"`
 	Reason        string                 `json:"reason,omitempty"`
 	WatchdogError string                 `json:"watchdog_error,omitempty"`
+	// CrashReport records that an unrecorded exit left a crash report written
+	// during this process generation. Vanilla can exit 0 after a fatal crash.
+	CrashReport bool `json:"crash_report,omitempty"`
 }
+
+// CleanServerStop reports a server-initiated clean stop (in-game /stop by an
+// operator or plugin): no manager/launcher stop reason was recorded, the JVM
+// exited 0 and left no crash report for this generation. Any other unrecorded
+// exit is a crash.
+func (e Exit) CleanServerStop() bool {
+	return !e.Deliberate && e.ExitCode == 0 && !e.CrashReport
+}
+
+// crashReportScanLimit bounds the directory entries examined at exit.
+const crashReportScanLimit = 4096
+
+// crashReportSince reports whether workingDir/crash-reports holds a regular
+// file (by Lstat; symlinks are ignored) modified at or after since. It reads
+// the directory listing only, never file contents. since is truncated to the
+// second to tolerate coarse filesystem timestamps; a previous generation's
+// report cannot be that recent because recovery waits at least ten seconds.
+func crashReportSince(workingDir string, since time.Time) bool {
+	dir := filepath.Join(workingDir, "crash-reports")
+	if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() {
+		return false
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	threshold := since.Truncate(time.Second)
+	for scanned := 0; scanned < crashReportScanLimit; {
+		names, err := f.Readdirnames(min(256, crashReportScanLimit-scanned))
+		for _, name := range names {
+			fi, e := os.Lstat(filepath.Join(dir, name))
+			if e == nil && fi.Mode().IsRegular() && !fi.ModTime().Before(threshold) {
+				return true
+			}
+		}
+		scanned += len(names)
+		if err != nil || len(names) == 0 {
+			return false
+		}
+	}
+	return false
+}
+
 type Request struct {
 	Identity  domain.ProcessIdentity `json:"identity"`
 	Command   string                 `json:"command,omitempty"`
@@ -398,10 +445,17 @@ loop:
 		stopTimer.Stop()
 	}
 	exit.ExitedAt = time.Now().UTC()
+	// ExitCode is -1 for a Unix signal death. Without a process state the code
+	// is unknown; record it as nonzero so a missing status is never mistaken
+	// for a clean server-initiated stop (exit code 0).
+	exit.ExitCode = -1
 	if cmd.ProcessState != nil {
 		exit.ExitCode = cmd.ProcessState.ExitCode()
 	}
 	exit = s.finalizeExit(exit)
+	if !exit.Deliberate {
+		exit.CrashReport = crashReportSince(disk.Spec.WorkingDir, identity.StartedAt)
+	}
 	if err = WriteJSON(filepath.Join(p.State, "exit.json"), exit); err != nil {
 		return fmt.Errorf("persist process exit: %w", err)
 	}

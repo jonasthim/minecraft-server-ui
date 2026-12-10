@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"github.com/jonasthim/minecraft-server-ui/internal/domain"
 	"github.com/jonasthim/minecraft-server-ui/internal/jobs"
@@ -84,9 +85,14 @@ func TestCrashAdmissionRollingWindowBoundary(t *testing.T) {
 	if _, e := database.Exec(`UPDATE users SET role='admin' WHERE id=1`); e != nil {
 		t.Fatal(e)
 	}
+	// Configure before the attempts: the window never reaches back past the
+	// latest administrator configuration.
+	configured := *now
+	*now = at("2026-10-16T11:40:00Z")
 	if _, e := s.ConfigureRecovery(t.Context(), "alpha", true, domain.User{ID: 1, Role: domain.RoleAdmin}); e != nil {
 		t.Fatal(e)
 	}
+	*now = configured
 	for i, ts := range []string{"2026-10-16T11:50:00Z", "2026-10-16T11:55:00Z", "2026-10-16T11:59:00Z"} {
 		_, e := database.Exec(`INSERT INTO crash_attempts(id,instance_id,epoch,actor_id,generation,identity_json,due_at,admitted_at,state) VALUES(?,'alpha',1,1,?,'{}',?,?,'admitted')`, string(rune('a'+i)), string(rune('a'+i)), stamp(at(ts)), stamp(at(ts)))
 		if e != nil {
@@ -372,5 +378,161 @@ func TestRecoveryGuardRetriesTransientNativeReadErrors(t *testing.T) {
 		return native.id, nil
 	}); e != nil || !started {
 		t.Fatalf("transient read blocked recovery: started=%v err=%v", started, e)
+	}
+}
+
+// An in-game /stop (operator or plugin) exits 0 without a recorded stop
+// reason. It is a clean stop: no retry, no crash event, and visible in state.
+func TestUnrecordedCleanExitIsNotRecoveredOrNotified(t *testing.T) {
+	database, s, now, _, _ := setup(t)
+	if _, e := database.Exec(`UPDATE users SET role='admin' WHERE id=1`); e != nil {
+		t.Fatal(e)
+	}
+	native := &nativeFake{id: domain.ProcessIdentity{InstanceID: "alpha", PID: 123, StartIdentity: "clean", StartedAt: now.Add(-time.Hour)}}
+	native.observation = supervisor.Observation{State: domain.StateCrashed, Exit: &launcher.Exit{Identity: native.id, ExitedAt: *now, ExitCode: 0}}
+	s.config.Native = native
+	notified := 0
+	s.config.OnCrash = func(context.Context, CrashEvent) error { notified++; return nil }
+	if _, e := s.ConfigureRecovery(t.Context(), "alpha", true, domain.User{ID: 1, Role: domain.RoleAdmin}); e != nil {
+		t.Fatal(e)
+	}
+	for range 2 {
+		if e := s.ObserveRecovery(t.Context()); e != nil {
+			t.Fatal(e)
+		}
+	}
+	status, e := s.Recovery(t.Context(), "alpha")
+	if e != nil || len(status.Attempts) != 0 || !status.Enabled || status.Reason != cleanStopReason {
+		t.Fatal(status, e)
+	}
+	var events int
+	if e = database.QueryRow(`SELECT count(*) FROM scheduler_crash_events`).Scan(&events); e != nil || events != 0 || notified != 0 {
+		t.Fatal(events, notified, e)
+	}
+}
+
+// Nonzero exits, signal deaths (Go reports -1 for a Unix signal; taskkill /F
+// reports 1) and exit 0 with a fresh crash report remain crashes: retried and
+// notified.
+func TestUnrecordedNonzeroExitIsRecoveredAndNotified(t *testing.T) {
+	for _, exit := range []launcher.Exit{{ExitCode: 1}, {ExitCode: -1}, {ExitCode: 137}, {ExitCode: 0, CrashReport: true}} {
+		database, s, now, _, _ := setup(t)
+		if _, e := database.Exec(`UPDATE users SET role='admin' WHERE id=1`); e != nil {
+			t.Fatal(e)
+		}
+		native := &nativeFake{id: domain.ProcessIdentity{InstanceID: "alpha", PID: 123, StartIdentity: "crash", StartedAt: now.Add(-time.Hour)}}
+		exit.Identity, exit.ExitedAt = native.id, *now
+		native.observation = supervisor.Observation{State: domain.StateCrashed, Exit: &exit}
+		s.config.Native = native
+		notified := 0
+		s.config.OnCrash = func(context.Context, CrashEvent) error { notified++; return nil }
+		if _, e := s.ConfigureRecovery(t.Context(), "alpha", true, domain.User{ID: 1, Role: domain.RoleAdmin}); e != nil {
+			t.Fatal(e)
+		}
+		if e := s.ObserveRecovery(t.Context()); e != nil {
+			t.Fatal(e)
+		}
+		status, e := s.Recovery(t.Context(), "alpha")
+		if e != nil || len(status.Attempts) != 1 || status.Attempts[0].State != "pending" || !status.Attempts[0].DueAt.Equal(now.Add(10*time.Second)) || notified != 1 {
+			t.Fatal(exit, status, e, notified)
+		}
+	}
+}
+
+// After three admitted attempts in the window, a further crash disables
+// recovery durably; only an administrator re-enable (which starts a fresh
+// window) resumes it.
+func TestCrashAfterThreeAttemptsDisablesUntilAdministratorReenables(t *testing.T) {
+	database, s, now, _, _ := setup(t)
+	if _, e := database.Exec(`UPDATE users SET role='admin' WHERE id=1`); e != nil {
+		t.Fatal(e)
+	}
+	admin := domain.User{ID: 1, Role: domain.RoleAdmin}
+	if _, e := s.ConfigureRecovery(t.Context(), "alpha", true, admin); e != nil {
+		t.Fatal(e)
+	}
+	// Three attempts admitted (and completed) after configuration, inside the window.
+	for i, offset := range []time.Duration{10 * time.Second, 50 * time.Second, 120 * time.Second} {
+		ts := stamp(now.Add(offset))
+		insertAdmittedAttempt(t, database, string(rune('a'+i)), ts, "succeeded")
+	}
+	*now = now.Add(3 * time.Minute)
+	native := &nativeFake{id: domain.ProcessIdentity{InstanceID: "alpha", PID: 456, StartIdentity: "fourth", StartedAt: now.Add(-time.Minute)}}
+	native.observation = supervisor.Observation{State: domain.StateCrashed, Exit: &launcher.Exit{Identity: native.id, ExitedAt: *now, ExitCode: 1}}
+	s.config.Native = native
+	for range 2 {
+		if e := s.ObserveRecovery(t.Context()); e != nil {
+			t.Fatal(e)
+		}
+	}
+	status, e := s.Recovery(t.Context(), "alpha")
+	if e != nil || status.Enabled || !strings.Contains(status.Reason, "Three restart attempts") || len(status.Attempts) != 3 {
+		t.Fatal(status, e)
+	}
+	for _, a := range status.Attempts {
+		if a.State != "admitted" {
+			t.Fatal("unexpected queued attempt", status)
+		}
+	}
+	// Later observations of the crashed generation stay disabled.
+	*now = now.Add(time.Minute)
+	if e = s.ObserveRecovery(t.Context()); e != nil {
+		t.Fatal(e)
+	}
+	if status, e = s.Recovery(t.Context(), "alpha"); e != nil || status.Enabled || len(status.Attempts) != 3 {
+		t.Fatal(status, e)
+	}
+	// Re-enable while the three attempts are still inside the old rolling
+	// window: the administrator's configuration starts a fresh budget.
+	if _, e = s.ConfigureRecovery(t.Context(), "alpha", true, admin); e != nil {
+		t.Fatal(e)
+	}
+	if e = s.ObserveRecovery(t.Context()); e != nil {
+		t.Fatal(e)
+	}
+	status, e = s.Recovery(t.Context(), "alpha")
+	if e != nil || !status.Enabled || len(status.Attempts) != 4 || status.Attempts[0].State != "pending" || !status.Attempts[0].DueAt.Equal(now.Add(10*time.Second)) {
+		t.Fatal(status, e)
+	}
+}
+
+// A third attempt whose restart is still in flight (the crashed generation has
+// not been replaced yet) is not a fourth crash and must not disable recovery.
+func TestInFlightThirdAttemptDoesNotDisableRecovery(t *testing.T) {
+	database, s, now, _, _ := setup(t)
+	if _, e := database.Exec(`UPDATE users SET role='admin' WHERE id=1`); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := s.ConfigureRecovery(t.Context(), "alpha", true, domain.User{ID: 1, Role: domain.RoleAdmin}); e != nil {
+		t.Fatal(e)
+	}
+	for i, offset := range []time.Duration{10 * time.Second, 50 * time.Second, 120 * time.Second} {
+		// The last attempt's restart job is still running.
+		state := "succeeded"
+		if i == 2 {
+			state = "running"
+		}
+		insertAdmittedAttempt(t, database, string(rune('a'+i)), stamp(now.Add(offset)), state)
+	}
+	*now = now.Add(3 * time.Minute)
+	native := &nativeFake{id: domain.ProcessIdentity{InstanceID: "alpha", PID: 456, StartIdentity: "third", StartedAt: now.Add(-time.Minute)}}
+	native.observation = supervisor.Observation{State: domain.StateCrashed, Exit: &launcher.Exit{Identity: native.id, ExitedAt: *now, ExitCode: 1}}
+	s.config.Native = native
+	if e := s.ObserveRecovery(t.Context()); e != nil {
+		t.Fatal(e)
+	}
+	status, e := s.Recovery(t.Context(), "alpha")
+	if e != nil || !status.Enabled || len(status.Attempts) != 3 {
+		t.Fatal(status, e)
+	}
+}
+
+func insertAdmittedAttempt(t *testing.T, database *sql.DB, id, ts, jobState string) {
+	t.Helper()
+	if _, e := database.Exec(`INSERT INTO jobs(id,instance_id,kind,state,created_at) VALUES(?,'alpha','crash_recovery',?,?)`, "job-"+id, jobState, ts); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := database.Exec(`INSERT INTO crash_attempts(id,instance_id,epoch,actor_id,generation,identity_json,due_at,admitted_at,state,job_id) VALUES(?,'alpha',1,1,?,'{}',?,?,'admitted',?)`, id, id, ts, ts, "job-"+id); e != nil {
+		t.Fatal(e)
 	}
 }

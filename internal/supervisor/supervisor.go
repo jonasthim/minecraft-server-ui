@@ -363,7 +363,9 @@ func (s *Supervisor) Inspect(ctx context.Context, id domain.ProcessIdentity) (Ob
 	var exit launcher.Exit
 	if err = launcher.ReadJSON(filepath.Join(p.State, "exit.json"), &exit); err == nil && exit.Identity == id {
 		state := domain.StateCrashed
-		if exit.Deliberate {
+		// A deliberate stop, or a server-initiated clean stop (exit 0, no crash
+		// report), is stopped; the scheduler applies the same rule to recovery.
+		if exit.Deliberate || exit.CleanServerStop() {
 			state = domain.StateStopped
 		}
 		return Observation{State: state, Exit: &exit, WatchdogError: exit.WatchdogError}, nil

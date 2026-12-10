@@ -40,9 +40,34 @@ func generation(identity domain.ProcessIdentity) string {
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
 }
-func proof(identity domain.ProcessIdentity, observed supervisor.Observation, now time.Time) bool {
+
+// finalExit reports exact final launcher exit evidence for an unrecorded stop:
+// the exact native generation exited, no manager/launcher stop reason was
+// recorded, and the exit time is consistent with that generation.
+func finalExit(identity domain.ProcessIdentity, observed supervisor.Observation, now time.Time) bool {
 	return identity.PID > 0 && identity.StartIdentity != "" && !identity.StartedAt.IsZero() && !observed.ProcessRunning && observed.Exit != nil && observed.Exit.Identity == identity && !observed.Exit.Deliberate && !observed.Exit.ExitedAt.IsZero() && !observed.Exit.ExitedAt.Before(identity.StartedAt) && !observed.Exit.ExitedAt.After(now)
 }
+
+// proof is crash evidence: an unrecorded exit with a nonzero code or with a
+// crash report from this generation (vanilla can exit 0 after a fatal crash).
+// Signal deaths are nonzero (Go reports -1 for a Unix signal; Windows
+// TerminateProcess reports the termination code, 1 for taskkill /F).
+func proof(identity domain.ProcessIdentity, observed supervisor.Observation, now time.Time) bool {
+	return finalExit(identity, observed, now) && !observed.Exit.CleanServerStop()
+}
+
+// cleanStop is a server-initiated clean stop (in-game /stop by an operator or
+// plugin): an unrecorded exit with code 0 and no crash report. It is neither
+// recovered nor notified as a crash.
+func cleanStop(identity domain.ProcessIdentity, observed supervisor.Observation, now time.Time) bool {
+	return finalExit(identity, observed, now) && observed.Exit.CleanServerStop()
+}
+
+const (
+	cleanStopReason = "Server stopped cleanly from inside the game (exit code 0, no crash report); not treated as a crash."
+	suspendedReason = "Three restart attempts within ten minutes; automatic recovery is suspended and disabled until an administrator re-enables it."
+)
+
 func (s *Service) Recovery(ctx context.Context, id string) (RecoveryStatus, error) {
 	out := RecoveryStatus{Attempts: []Attempt{}}
 	if _, e := s.selection(ctx, id); e != nil {
@@ -210,8 +235,11 @@ func (s *Service) cancelRecoveryLocked(ctx context.Context, id string, actor dom
 }
 
 func (s *Service) retryDelay(ctx context.Context, id string, now time.Time) (time.Duration, bool, error) {
+	// The rolling window starts no earlier than the latest administrator
+	// recovery configuration, so an explicit re-enable after suspension grants
+	// a fresh budget. Deliberate and update stops do not reset it.
 	var count int
-	e := s.db.QueryRowContext(ctx, `SELECT count(*) FROM crash_attempts WHERE instance_id=? AND admitted_at!='' AND admitted_at>=?`, id, stamp(now.Add(-10*time.Minute))).Scan(&count)
+	e := s.db.QueryRowContext(ctx, `SELECT count(*) FROM crash_attempts WHERE instance_id=? AND admitted_at!='' AND admitted_at>=? AND admitted_at>=COALESCE((SELECT max(ts) FROM audit_log WHERE action='recovery.configure' AND instance_id=?),'')`, id, stamp(now.Add(-10*time.Minute)), id).Scan(&count)
 	if e != nil {
 		return 0, false, e
 	}
@@ -259,7 +287,18 @@ func (s *Service) ObserveRecovery(ctx context.Context) error {
 			continue
 		}
 		observed, e := s.config.Native.Inspect(ctx, identity)
-		if e != nil || !proof(identity, observed, s.now()) {
+		if e != nil {
+			continue
+		}
+		if cleanStop(identity, observed, s.now()) {
+			// Record the clean stop in recovery state while recovery is armed.
+			// A disabled row keeps the reason that explains why it is disabled.
+			if _, e = s.db.ExecContext(ctx, `UPDATE crash_recovery SET reason=? WHERE instance_id=? AND enabled=1 AND reason!=?`, cleanStopReason, it.id, cleanStopReason); e != nil {
+				return e
+			}
+			continue
+		}
+		if !proof(identity, observed, s.now()) {
 			continue
 		}
 		gen := generation(identity)
@@ -289,7 +328,12 @@ func (s *Service) reserveAttempt(ctx context.Context, id, gen string, actor, epo
 		return e
 	}
 	if !allowed {
-		_, e = s.db.ExecContext(ctx, `UPDATE crash_recovery SET reason='Three restart attempts within ten minutes; automatic recovery is suspended.' WHERE instance_id=?`, id)
+		// The window is exhausted and this generation crashed again. Disable
+		// recovery durably so a crash loop cannot continue at three restarts per
+		// ten minutes; only an administrator re-enable resumes it. An attempt
+		// still in flight (its restart has not produced a new generation yet)
+		// is not a further crash.
+		_, e = s.db.ExecContext(ctx, `UPDATE crash_recovery SET enabled=0,reason=? WHERE instance_id=? AND enabled=1 AND epoch=? AND NOT EXISTS(SELECT 1 FROM crash_attempts a LEFT JOIN jobs j ON j.id=a.job_id WHERE a.instance_id=? AND (a.state IN('pending','queued') OR (a.state='admitted' AND COALESCE(j.state,'running') IN('queued','running'))))`, suspendedReason, id, epoch, id)
 		return e
 	}
 	raw, _ := json.Marshal(identity)
