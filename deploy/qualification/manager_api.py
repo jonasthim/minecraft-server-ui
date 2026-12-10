@@ -7,6 +7,7 @@ bodies, cookies, passwords, database contents or subprocess output.
 import http.cookiejar
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import subprocess
@@ -44,6 +45,44 @@ def client():
                                       urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
 
 
+SAFE_LOG_TEXT = re.compile(r"[A-Za-z0-9 :;,._/()'%-]{1,200}")
+SECRET_HINT = re.compile(r"(?i)pass|token|secret|credential|key|cookie|bearer")
+
+
+def manager_log_summary(limit=60):
+    """Failure-only: the Windows service's own log, reduced to record names,
+    levels, numbers and secret-free error text."""
+    if os.name != "nt":
+        return
+    path = Path(r"C:\ProgramData\MinecraftUI\logs\manager.log")
+    try:
+        with path.open("rb") as handle:
+            handle.seek(max(0, path.stat().st_size - 262144))
+            lines = handle.read().decode("utf-8", "replace").splitlines()[-limit:]
+    except OSError as error:
+        print("MANAGERLOG unavailable " + type(error).__name__, file=sys.stderr, flush=True)
+        return
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        fields = [str(record.get("time", ""))[:40], str(record.get("level", ""))[:8]]
+        message = record.get("msg")
+        fields.append(message if isinstance(message, str) and SAFE_LOG_TEXT.fullmatch(message) else "unprintable")
+        for name, value in record.items():
+            if name in {"time", "level", "msg"} or not re.fullmatch(r"[a-z_]{1,32}", name):
+                continue
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                fields.append(f"{name}={value}")
+            elif isinstance(value, str) and SAFE_LOG_TEXT.fullmatch(value) and not SECRET_HINT.search(value):
+                fields.append(f"{name}={value}")
+        print("MANAGERLOG " + " ".join(fields), file=sys.stderr)
+    sys.stderr.flush()
+
+
 def ready():
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
@@ -53,6 +92,7 @@ def ready():
         except (OSError, RuntimeError, ValueError):
             pass
         time.sleep(1)
+    manager_log_summary()
     raise RuntimeError("installed manager did not become ready in 60 seconds")
 
 

@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"golang.org/x/sys/windows/svc"
@@ -60,7 +61,7 @@ func (h *nativeService) Execute(_ []string, requests <-chan svc.ChangeRequest, s
 
 // runNativeService integrates with SCM when installed as a service. run must own
 // supervisor.Shutdown and wait for every JVM before returning on cancellation.
-func runNativeService(ctx context.Context, run func(context.Context) error) (bool, error) {
+func runNativeService(ctx context.Context, dataDir string, run func(context.Context) error) (bool, error) {
 	service, err := svc.IsWindowsService()
 	if err != nil {
 		return false, fmt.Errorf("detect native service: %w", err)
@@ -68,9 +69,22 @@ func runNativeService(ctx context.Context, run func(context.Context) error) (boo
 	if !service {
 		return false, nil
 	}
+	// SCM attaches no console: without a file, every structured log record and
+	// the final startup/shutdown error would be discarded.
+	if file, e := openRotatingLog(dataDir, serviceLogLimit); e == nil {
+		defer file.Close()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(file, nil)))
+	}
+	slog.Info("native service starting", "version", version)
 	handler := &nativeService{ctx: ctx, run: run}
 	if err = svc.Run("MinecraftUI", handler); err != nil {
+		slog.Error("native service control failed", "error", err)
 		return true, err
+	}
+	if handler.err != nil {
+		slog.Error("native service stopped with an error", "error", handler.err)
+	} else {
+		slog.Info("native service stopped")
 	}
 	return true, handler.err
 }

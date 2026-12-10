@@ -93,7 +93,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		if handled, err := runNativeService(ctx, func(serviceCtx context.Context) error { return serve(serviceCtx, cfg) }); handled || err != nil {
+		if handled, err := runNativeService(ctx, cfg.DataDir, func(serviceCtx context.Context) error { return serve(serviceCtx, cfg) }); handled || err != nil {
 			return err
 		}
 		return serve(ctx, cfg)
@@ -521,12 +521,14 @@ type startupContent interface{ Reconcile(context.Context) error }
 func reconcileStartup(ctx context.Context, queue *jobs.Service, native startupNative, instances *instance.Service, operations *lifecycle.Service, worlds *world.Service, backups startupBackups, contents, packs, updates, schedules startupContent, guard *stoppedMutationGuard, log *slog.Logger, windows bool) error {
 	// Recover durable work without dispatch until files and previous processes
 	// have been reconciled. Linux games keep running across manager restarts.
+	started := time.Now()
 	if err := queue.StartPaused(ctx); err != nil {
 		return err
 	}
 	if err := native.Autostart(ctx, nil); err != nil {
 		return fmt.Errorf("native prior-process reconciliation: %w", err)
 	}
+	log.Info("startup prior-process reconciliation complete", "elapsed_ms", time.Since(started).Milliseconds())
 	if backups == nil {
 		return domain.E(domain.CodeUnavailable, "backup startup recovery is unavailable")
 	}
@@ -588,6 +590,7 @@ func reconcileStartup(ctx context.Context, queue *jobs.Service, native startupNa
 			if err := native.Autostart(ctx, plans); err != nil {
 				return fmt.Errorf("native autostart: %w", err)
 			}
+			log.Info("startup native autostart complete", "instances", len(plans), "elapsed_ms", time.Since(started).Milliseconds())
 		}
 		if err := operations.VerifyRunningAfterReconcile(ctx); err != nil {
 			return fmt.Errorf("queue startup readiness: %w", err)
@@ -596,6 +599,7 @@ func reconcileStartup(ctx context.Context, queue *jobs.Service, native startupNa
 			return err
 		}
 	}
+	log.Info("startup reconciliation complete", "elapsed_ms", time.Since(started).Milliseconds())
 
 	return nil
 }
